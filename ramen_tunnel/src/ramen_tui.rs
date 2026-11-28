@@ -23,21 +23,21 @@ use crate::ramen_tunnel::{
     RAMEN_PROFILES_DIR_NAME, RAMEN_REMOTE_COLLAB_DIR_NAME, RAMEN_SHARE_DIR_NAME,
     RAMEN_SOCKET_RECV_BUFFER_BYTES, RAMEN_SOCKET_SEND_BACKOFF_MILLIS,
     RAMEN_SOCKET_SEND_MAX_ATTEMPTS, RamenAbsolutePath, RamenAppConfig, RamenCollaboratorId,
-    RamenDeliveryBatch, RamenDiscoveredProfileList, RamenEndpoint, RamenError, RamenIdentityName,
-    RamenIpAddress, RamenIpProtocolFamily, RamenOutboundFrameMeta, RamenPadLineIndex,
-    RamenPeerConfigRecord, RamenPeerRoster, RamenPeerSessionState, RamenResetAction,
+    RamenDeliveryBatch, RamenEndpoint, RamenError, RamenIdentityName, RamenIpAddress,
+    RamenIpProtocolFamily, RamenOutboundFrameMeta, RamenPadLineIndex, RamenPeerConfigRecord,
+    RamenPeerRoster, RamenPeerSessionState, RamenProfileWalkAction, RamenResetAction,
     RamenResetControlDirective, RamenSessionDeliveryEvent, RamenTrafficLightState, RamenUdpPort,
-    RamenUserProfileTarget, append_ramen_error_log_entry, authenticate_and_decode_ramen_packet,
+    append_ramen_error_log_entry, authenticate_and_decode_ramen_packet,
     build_canonical_receive_pad_path, build_canonical_send_pad_path,
     build_canonical_share_pad_path, build_default_error_log_path, build_profile_config_toml_path,
     burn_authenticated_rx_pad_line_and_prune, consume_next_tx_pad_line_destructive,
-    discover_local_user_profile_directories, encode_ramen_otp_packet,
-    find_first_available_ramen_pad_index, generate_ramen_otp_padset_with_share_copy,
-    load_ramen_app_config_from_toml, parse_ramen_packet_header_fail_fast,
-    read_current_timestamp_mod_4096_secs, read_rx_pad_line_nondestructive,
-    resolve_current_working_directory, resolve_executable_parent_directory,
-    resolve_user_profile_argument, securely_wipe_and_remove_profile_share_directory,
-    split_next_utf8_packet_chunk, write_ramen_app_config_to_toml,
+    encode_ramen_otp_packet, find_first_available_ramen_pad_index,
+    generate_ramen_otp_padset_with_share_copy, load_ramen_app_config_from_toml,
+    parse_ramen_packet_header_fail_fast, read_current_timestamp_mod_4096_secs,
+    read_rx_pad_line_nondestructive, resolve_current_working_directory,
+    resolve_executable_parent_directory, securely_wipe_and_remove_profile_share_directory,
+    select_nth_profile_directory_from_walk, split_next_utf8_packet_chunk,
+    walk_profile_directories_streaming, write_ramen_app_config_to_toml,
 };
 
 use crossterm::{
@@ -358,43 +358,75 @@ fn print_no_user_profile_found_message() -> Result<(), RamenError> {
     Ok(())
 }
 
-/// Selects one local-user profile from a discovered list:
+/// Formats and prints one numbered profile entry during multi-profile selection.
+fn write_discovered_profile_choice_line(
+    out: &mut io::Stdout,
+    one_based_index: usize,
+    profile_dir: &RamenAbsolutePath,
+) -> Result<(), RamenError> {
+    let dir_str: &str = profile_dir.read_absolute_path_str()?;
+    let leaf_name: Option<&str> = std::path::Path::new(dir_str)
+        .file_name()
+        .and_then(|name| name.to_str());
+    let write_res = match leaf_name {
+        Some(name) => writeln!(out, "  [{}] {}  ({})", one_based_index, name, dir_str),
+        None => writeln!(out, "  [{}] {}", one_based_index, dir_str),
+    };
+    if write_res.is_err() {
+        return Err(RamenError::SetupStdoutWriteFailed);
+    }
+    Ok(())
+}
+
+/// Selects one local-user profile under `search_root` via the two-pass streaming walk:
 /// - 0 profiles -> prints guidance blurb and returns `ProfileNotFound`
-/// - 1 profile  -> selects automatically with no Q&A
-/// - 2+ profiles -> interactive numbered Q&A chooser
-fn select_local_user_profile_from_list(
-    discovered: &RamenDiscoveredProfileList,
+/// - 1 profile  -> boots automatically with no Q&A and no second pass
+/// - 2+ profiles -> streams the numbered list on Pass 1, prompts for `1..=count`,
+///   and retrieves the chosen `RamenAbsolutePath` on Pass 2
+fn select_local_user_profile_via_streaming_walk(
+    search_root: &RamenAbsolutePath,
 ) -> Result<RamenAbsolutePath, RamenError> {
-    let count: usize = discovered.read_discovered_profile_count();
+    let mut deferred_first_profile: Option<RamenAbsolutePath> = None;
+
+    let walk_summary =
+        match walk_profile_directories_streaming(search_root, |one_based_index, profile_dir| {
+            // Defer printing profile #1 until a second profile is found so a
+            // single-profile auto-boot prints nothing before entering the TUI.
+            if one_based_index == 1 {
+                deferred_first_profile = Some(profile_dir.clone());
+                return Ok(RamenProfileWalkAction::ContinueWalk);
+            }
+
+            let mut out = io::stdout();
+            if one_based_index == 2 {
+                if writeln!(out, "\nMultiple local-user profiles were found:").is_err() {
+                    return Err(RamenError::SetupStdoutWriteFailed);
+                }
+                if let Some(ref first_dir) = deferred_first_profile {
+                    write_discovered_profile_choice_line(&mut out, 1, first_dir)?;
+                }
+            }
+            write_discovered_profile_choice_line(&mut out, one_based_index, profile_dir)?;
+            Ok(RamenProfileWalkAction::ContinueWalk)
+        }) {
+            Ok(summary) => summary,
+            Err(RamenError::ProfileNotFound) => {
+                print_no_user_profile_found_message()?;
+                return Err(RamenError::ProfileNotFound);
+            }
+            Err(other_err) => return Err(other_err),
+        };
+
+    let count: usize = walk_summary.read_walk_discovered_profile_count();
     if count == 0 {
         print_no_user_profile_found_message()?;
         return Err(RamenError::ProfileNotFound);
     }
     if count == 1 {
-        let only = discovered.borrow_discovered_profile_at(0)?;
-        return Ok(only.borrow_profile_directory_path().clone());
-    }
-
-    let mut out = io::stdout();
-    if writeln!(out, "\nMultiple local-user profiles were found:").is_err() {
-        return Err(RamenError::SetupStdoutWriteFailed);
-    }
-    for idx in 0..count {
-        let entry = discovered.borrow_discovered_profile_at(idx)?;
-        let num_1based: usize = idx.saturating_add(1);
-        if writeln!(
-            out,
-            "  [{}] {}  ({})",
-            num_1based,
-            entry.borrow_profile_user_name().read_identity_name_str()?,
-            entry
-                .borrow_profile_directory_path()
-                .read_absolute_path_str()?
-        )
-        .is_err()
-        {
-            return Err(RamenError::SetupStdoutWriteFailed);
-        }
+        return match walk_summary.borrow_first_discovered_profile_dir() {
+            Some(only_dir) => Ok(only_dir.clone()),
+            None => Err(RamenError::ProfileNotFound),
+        };
     }
 
     let prompt_label = format!("Choose local-user profile (1..={})", count);
@@ -403,36 +435,34 @@ fn select_local_user_profile_from_list(
         Ok(n) if (1..=count).contains(&n) => n,
         _ => return Err(RamenError::ProfileSelectionInvalid),
     };
-    let chosen_idx: usize = chosen_1based
-        .checked_sub(1)
-        .ok_or(RamenError::ProfileSelectionInvalid)?;
-    let chosen = discovered.borrow_discovered_profile_at(chosen_idx)?;
-    Ok(chosen.borrow_profile_directory_path().clone())
+    select_nth_profile_directory_from_walk(search_root, chosen_1based)
 }
 
 /// Resolves which local-user profile directory to boot.
+///
+/// - When `--user-profile <ABS_PATH>` is given, walks from `<ABS_PATH>` directly.
+/// - Otherwise, walks from `<executable_parent>/profiles` (avoiding unrelated
+///   build artifacts such as `target/debug/deps/` during development).
 fn resolve_active_local_user_profile_directory(
     explicit_arg: Option<RamenAbsolutePath>,
 ) -> Result<RamenAbsolutePath, RamenError> {
     if let Some(arg_path) = explicit_arg {
-        match resolve_user_profile_argument(&arg_path) {
-            Ok(RamenUserProfileTarget::SingleProfileDirectory(profile_dir)) => {
-                return Ok(profile_dir);
-            }
-            Ok(RamenUserProfileTarget::ProfileRootCandidates(list)) => {
-                return select_local_user_profile_from_list(&list);
-            }
-            Err(RamenError::ProfileNotFound) => {
-                print_no_user_profile_found_message()?;
-                return Err(RamenError::ProfileNotFound);
-            }
-            Err(other_err) => return Err(other_err),
-        }
+        return select_local_user_profile_via_streaming_walk(&arg_path);
     }
 
     let exe_parent = resolve_executable_parent_directory()?;
-    let discovered = discover_local_user_profile_directories(&exe_parent)?;
-    select_local_user_profile_from_list(&discovered)
+    let exe_str: &str = exe_parent.read_absolute_path_str()?;
+    let exe_clean: &str = if exe_str == "/" {
+        ""
+    } else {
+        exe_str.trim_end_matches('/')
+    };
+    let default_profiles_candidate = format!("{}/{}", exe_clean, RAMEN_PROFILES_DIR_NAME);
+    let default_profiles_root = validate_setup_path_or_explain_constant(
+        "default_profiles_dir",
+        &default_profiles_candidate,
+    )?;
+    select_local_user_profile_via_streaming_walk(&default_profiles_root)
 }
 
 /// Automatically zero-overwrites and removes `<profile_dir>/share/` during boot

@@ -98,8 +98,8 @@ pub const RAMEN_REMOTE_COLLAB_DIR_NAME: &str = "remote_collab";
 pub const RAMEN_SHARE_DIR_NAME: &str = "share";
 pub const RAMEN_ABSOLUTE_PATH_MAX_BYTES: usize = 256;
 pub const RAMEN_LINE_FILE_PATH_MAX_BYTES: usize = RAMEN_ABSOLUTE_PATH_MAX_BYTES + 48;
-pub const RAMEN_MAX_DISCOVERED_PROFILES: usize = 64;
-const RAMEN_PROFILE_SCAN_MAX_ENTRIES: usize = 256;
+const RAMEN_PROFILE_WALK_MAX_DEPTH: usize = 4;
+const RAMEN_PROFILE_WALK_MAX_STEPS: usize = 2_048;
 const RAMEN_SHARE_MAX_DIR_DEPTH: usize = 16;
 const RAMEN_SHARE_CLEANUP_MAX_OPERATIONS: usize = 500_000;
 const RAMEN_SHARE_MAX_FILE_BYTES: u64 = 16_777_216;
@@ -1928,226 +1928,320 @@ pub fn build_canonical_share_pad_path(
     )
 }
 
-/// One validated, non-symlink local-user profile discovered under
-/// `<base>/profiles/local_users/<name>` containing a regular `ramen.toml` file.
+/// Control signal returned by the caller's visitor callback during a streaming
+/// `ramen.toml` directory walk.
+#[cfg_attr(any(test, debug_assertions), derive(Debug))]
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum RamenProfileWalkAction {
+    ContinueWalk,
+    StopWalk,
+}
+
+/// Zero-heap summary returned by `walk_profile_directories_streaming`.
 ///
-/// Project context: allows Ramen Tunnel to auto-boot when exactly one local-user
-/// profile is installed, or present a deterministic chooser when multiple profiles
-/// coexist on the same machine.
+/// Project context: replaces the former 64-slot pre-allocated profile list
+/// (`~39.4 KiB`) with a single `Option<RamenAbsolutePath>` (`536 B`) plus a
+/// count. When exactly one `ramen.toml` is found, the caller boots directly
+/// from `borrow_first_discovered_profile_dir()` without running a second pass.
 #[cfg_attr(any(test, debug_assertions), derive(Debug))]
 #[derive(Clone, PartialEq, Eq)]
-pub struct RamenDiscoveredProfile {
-    profile_user_name: RamenIdentityName,
-    profile_directory_path: RamenAbsolutePath,
+pub struct RamenProfileWalkSummary {
+    discovered_profile_count: usize,
+    first_discovered_profile_dir: Option<RamenAbsolutePath>,
 }
 
-impl RamenDiscoveredProfile {
-    /// Borrows the validated ASCII identity name of this discovered local-user profile.
-    pub fn borrow_profile_user_name(&self) -> &RamenIdentityName {
-        &self.profile_user_name
+impl RamenProfileWalkSummary {
+    /// Returns the number of valid non-symlink profile directories found.
+    pub fn read_walk_discovered_profile_count(&self) -> usize {
+        self.discovered_profile_count
     }
 
-    /// Borrows the validated absolute directory path containing this profile's `ramen.toml`
-    /// and directional OTP pad trees.
-    pub fn borrow_profile_directory_path(&self) -> &RamenAbsolutePath {
-        &self.profile_directory_path
+    /// Borrows the first discovered profile directory, if at least one was found.
+    pub fn borrow_first_discovered_profile_dir(&self) -> Option<&RamenAbsolutePath> {
+        self.first_discovered_profile_dir.as_ref()
     }
 }
 
-/// Fixed-capacity, alphabetically sorted stack collection of discovered local-user profiles.
+fn should_skip_profile_walk_directory_name(dir_name: &str) -> bool {
+    dir_name.starts_with('.')
+        || dir_name == RAMEN_REMOTE_COLLAB_DIR_NAME
+        || dir_name == RAMEN_SHARE_DIR_NAME
+        || dir_name == "target"
+        || dir_name.ends_with("_pad")
+        || dir_name.starts_with("padnest_")
+}
+
+fn directory_contains_regular_ramen_toml(
+    candidate_dir: &RamenAbsolutePath,
+) -> Result<bool, RamenError> {
+    let toml_path = build_profile_config_toml_path(candidate_dir)?;
+    let toml_str = toml_path.read_absolute_path_str()?;
+    match fs::symlink_metadata(toml_str) {
+        Ok(meta) => Ok(!meta.file_type().is_symlink() && meta.file_type().is_file()),
+        Err(_) => Ok(false),
+    }
+}
+
+/// Bounded, iterative, symlink-safe streaming walk from `search_root` to find
+/// directories containing a regular, non-symlink `ramen.toml` file.
 ///
-/// Project context: avoids heap allocation during profile discovery inside `ramen_tunnel.rs`
-/// and bounds directory scanning to `RAMEN_MAX_DISCOVERED_PROFILES` entries.
-#[cfg_attr(any(test, debug_assertions), derive(Debug))]
-#[derive(Clone)]
-pub struct RamenDiscoveredProfileList {
-    profile_slots: [Option<RamenDiscoveredProfile>; RAMEN_MAX_DISCOVERED_PROFILES],
-    profile_count: usize,
-}
-
-impl RamenDiscoveredProfileList {
-    /// Creates an empty fixed-capacity profile discovery list.
-    pub fn create_empty_discovered_profile_list() -> RamenDiscoveredProfileList {
-        RamenDiscoveredProfileList {
-            profile_slots: [const { None }; RAMEN_MAX_DISCOVERED_PROFILES],
-            profile_count: 0,
-        }
+/// Project context:
+/// - Handles both direct profile directories (depth 0: `<search_root>/ramen.toml`)
+///   and parent folders (such as `<executable_parent>/profiles` or `--user-profile <dir>`)
+///   with one zero-heap traversal (~1.3 KiB traversal stack; no pre-allocated list).
+/// - Once a directory contains `ramen.toml`, it is reported to `on_profile_found`
+///   with a 1-based index and pruned so the walker never descends into that profile's
+///   one-time pad trees, `remote_collab/`, or `share/`.
+/// - Skips symlinks, hidden directories (such as `.git`), `target`, `remote_collab`,
+///   `share`, `*_pad`, and `padnest_*`, and enforces strict depth
+///   (`RAMEN_PROFILE_WALK_MAX_DEPTH`) and step (`RAMEN_PROFILE_WALK_MAX_STEPS`) bounds.
+pub fn walk_profile_directories_streaming<F>(
+    search_root: &RamenAbsolutePath,
+    mut on_profile_found: F,
+) -> Result<RamenProfileWalkSummary, RamenError>
+where
+    F: FnMut(usize, &RamenAbsolutePath) -> Result<RamenProfileWalkAction, RamenError>,
+{
+    struct ProfileWalkStackFrame {
+        dir_entries: ReadDir,
+        dir_path_bytes: [u8; RAMEN_ABSOLUTE_PATH_MAX_BYTES],
+        dir_path_len: usize,
     }
 
-    /// Returns the number of valid local-user profiles discovered (`0..=RAMEN_MAX_DISCOVERED_PROFILES`).
-    pub fn read_discovered_profile_count(&self) -> usize {
-        self.profile_count
-    }
-
-    /// Borrows the discovered profile at sorted zero-based `index`, returning
-    /// `Err(RamenError::ProfileSelectionInvalid)` if out of bounds.
-    pub fn borrow_discovered_profile_at(
-        &self,
-        index: usize,
-    ) -> Result<&RamenDiscoveredProfile, RamenError> {
-        if index >= self.profile_count {
-            return Err(RamenError::ProfileSelectionInvalid);
-        }
-        match self.profile_slots.get(index).and_then(|s| s.as_ref()) {
-            Some(entry) => Ok(entry),
-            None => Err(RamenError::ProfileSelectionInvalid),
-        }
-    }
-
-    fn insert_sorted_discovered_profile(
-        &mut self,
-        candidate: RamenDiscoveredProfile,
-    ) -> Result<(), RamenError> {
-        if self.profile_count >= RAMEN_MAX_DISCOVERED_PROFILES {
-            return Err(RamenError::ProfileDirectoryReadFailed);
-        }
-        let candidate_name = candidate
-            .borrow_profile_user_name()
-            .read_identity_name_str()?;
-        let mut insert_pos: usize = self.profile_count;
-        for idx in 0..self.profile_count {
-            if let Some(Some(existing)) = self.profile_slots.get(idx) {
-                let existing_name = existing
-                    .borrow_profile_user_name()
-                    .read_identity_name_str()?;
-                if candidate_name < existing_name {
-                    insert_pos = idx;
-                    break;
-                }
-            }
-        }
-        let mut shift_idx: usize = self.profile_count;
-        while shift_idx > insert_pos {
-            let prev_idx = shift_idx
-                .checked_sub(1)
-                .ok_or(RamenError::ProfileDirectoryReadFailed)?;
-            let moved = self
-                .profile_slots
-                .get_mut(prev_idx)
-                .and_then(|slot| slot.take());
-            if let Some(dst) = self.profile_slots.get_mut(shift_idx) {
-                *dst = moved;
-            }
-            shift_idx = prev_idx;
-        }
-        if let Some(dst) = self.profile_slots.get_mut(insert_pos) {
-            *dst = Some(candidate);
-        }
-        self.profile_count = self
-            .profile_count
-            .checked_add(1)
-            .ok_or(RamenError::ProfileDirectoryReadFailed)?;
-        Ok(())
-    }
-}
-
-/// Scans `<base_dir>/profiles/local_users/` for valid non-symlink profile directories
-/// containing a regular `ramen.toml` file.
-pub fn discover_local_user_profile_directories(
-    base_dir: &RamenAbsolutePath,
-) -> Result<RamenDiscoveredProfileList, RamenError> {
-    let mut list = RamenDiscoveredProfileList::create_empty_discovered_profile_list();
-    let local_users_root = join_absolute_path_segments_no_heap(
-        base_dir.read_absolute_path_str()?,
-        &[RAMEN_PROFILES_DIR_NAME, RAMEN_LOCAL_USERS_DIR_NAME],
-    )?;
-    let root_str = local_users_root.read_absolute_path_str()?;
-
+    let root_str = search_root.read_absolute_path_str()?;
     match fs::symlink_metadata(root_str) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                return Err(RamenError::ProfileDirectoryReadFailed);
+                #[cfg(debug_assertions)]
+                eprintln!(
+                    "RMN-{}: walk_profile_directories_streaming: search_root is not a regular directory",
+                    RamenError::ProfileNotFound.ramen_error_code()
+                );
+                return Err(RamenError::ProfileNotFound);
             }
         }
-        Err(io_err) if io_err.kind() == ErrorKind::NotFound => return Ok(list),
-        Err(_) => return Err(RamenError::ProfileDirectoryReadFailed),
+        Err(io_err) if io_err.kind() == ErrorKind::NotFound => {
+            #[cfg(debug_assertions)]
+            eprintln!(
+                "RMN-{}: walk_profile_directories_streaming: search_root not found",
+                RamenError::ProfileNotFound.ramen_error_code()
+            );
+            return Err(RamenError::ProfileNotFound);
+        }
+        Err(_io_err) => {
+            #[cfg(debug_assertions)]
+            eprintln!(
+                "RMN-{}: walk_profile_directories_streaming: metadata failed: {:?}",
+                RamenError::ProfileDirectoryReadFailed.ramen_error_code(),
+                _io_err.kind()
+            );
+            return Err(RamenError::ProfileDirectoryReadFailed);
+        }
     }
 
-    let entries = fs::read_dir(root_str).map_err(|_| RamenError::ProfileDirectoryReadFailed)?;
-    let mut scanned: usize = 0;
-    for entry_res in entries {
-        scanned = scanned.saturating_add(1);
-        if scanned > RAMEN_PROFILE_SCAN_MAX_ENTRIES {
-            break;
+    // Depth 0: if search_root itself directly contains ramen.toml, report it and prune.
+    if directory_contains_regular_ramen_toml(search_root)? {
+        let _action = on_profile_found(1, search_root)?;
+        return Ok(RamenProfileWalkSummary {
+            discovered_profile_count: 1,
+            first_discovered_profile_dir: Some(search_root.clone()),
+        });
+    }
+
+    let root_rd = match fs::read_dir(root_str) {
+        Ok(rd) => rd,
+        Err(_io_err) => {
+            #[cfg(debug_assertions)]
+            eprintln!(
+                "RMN-{}: walk_profile_directories_streaming: read_dir failed: {:?}",
+                RamenError::ProfileDirectoryReadFailed.ramen_error_code(),
+                _io_err.kind()
+            );
+            return Err(RamenError::ProfileDirectoryReadFailed);
         }
+    };
+    let mut root_buf = [0u8; RAMEN_ABSOLUTE_PATH_MAX_BYTES];
+    let root_len = append_stack_bytes_checked(
+        &mut root_buf,
+        0,
+        root_str.as_bytes(),
+        RamenError::ConfigPathTooLong,
+    )?;
+
+    let mut dir_stack: [Option<ProfileWalkStackFrame>; RAMEN_PROFILE_WALK_MAX_DEPTH] =
+        [const { None }; RAMEN_PROFILE_WALK_MAX_DEPTH];
+    if let Some(slot0) = dir_stack.get_mut(0) {
+        *slot0 = Some(ProfileWalkStackFrame {
+            dir_entries: root_rd,
+            dir_path_bytes: root_buf,
+            dir_path_len: root_len,
+        });
+    }
+    let mut stack_depth: usize = 1;
+    let mut discovered_count: usize = 0;
+    let mut first_discovered: Option<RamenAbsolutePath> = None;
+
+    for _step in 0..RAMEN_PROFILE_WALK_MAX_STEPS {
+        if stack_depth == 0 {
+            return Ok(RamenProfileWalkSummary {
+                discovered_profile_count: discovered_count,
+                first_discovered_profile_dir: first_discovered,
+            });
+        }
+
+        let top_idx = stack_depth
+            .checked_sub(1)
+            .ok_or(RamenError::ProfileDirectoryReadFailed)?;
+        let (next_entry_opt, parent_buf, parent_len) = {
+            let frame = dir_stack
+                .get_mut(top_idx)
+                .and_then(|s| s.as_mut())
+                .ok_or(RamenError::ProfileDirectoryReadFailed)?;
+            (
+                frame.dir_entries.next(),
+                frame.dir_path_bytes,
+                frame.dir_path_len,
+            )
+        };
+
+        let Some(entry_res) = next_entry_opt else {
+            if let Some(slot) = dir_stack.get_mut(top_idx) {
+                *slot = None;
+            }
+            stack_depth = top_idx;
+            continue;
+        };
+
         let Ok(entry) = entry_res else {
             continue;
         };
-        let Ok(file_type) = entry.file_type() else {
+        let Ok(entry_ft) = entry.file_type() else {
             continue;
         };
-        if file_type.is_symlink() || !file_type.is_dir() {
+        if entry_ft.is_symlink() || !entry_ft.is_dir() {
             continue;
         }
+
         let file_name = entry.file_name();
         let Some(name_str) = file_name.to_str() else {
             continue;
         };
-        let Ok(user_name) = RamenIdentityName::parse_identity_name_text(name_str) else {
+        if should_skip_profile_walk_directory_name(name_str) {
+            continue;
+        }
+
+        let Some(parent_str) = parent_buf
+            .get(..parent_len)
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        else {
             continue;
         };
-        let Ok(profile_dir) = join_absolute_path_segments_no_heap(root_str, &[name_str]) else {
+        let Ok(child_dir) = join_absolute_path_segments_no_heap(parent_str, &[name_str]) else {
             continue;
         };
-        let Ok(toml_path) = build_profile_config_toml_path(&profile_dir) else {
+        let Ok(child_str) = child_dir.read_absolute_path_str() else {
             continue;
         };
-        let Ok(toml_str) = toml_path.read_absolute_path_str() else {
+
+        // Re-verify via symlink_metadata to guard against symlink swaps.
+        let Ok(child_meta) = fs::symlink_metadata(child_str) else {
             continue;
         };
-        if let Ok(toml_meta) = fs::symlink_metadata(toml_str)
-            && !toml_meta.file_type().is_symlink()
-            && toml_meta.file_type().is_file()
-        {
-            list.insert_sorted_discovered_profile(RamenDiscoveredProfile {
-                profile_user_name: user_name,
-                profile_directory_path: profile_dir,
-            })?;
+        if child_meta.file_type().is_symlink() || !child_meta.file_type().is_dir() {
+            continue;
+        }
+
+        if matches!(directory_contains_regular_ramen_toml(&child_dir), Ok(true)) {
+            discovered_count = discovered_count
+                .checked_add(1)
+                .ok_or(RamenError::ProfileDirectoryReadFailed)?;
+            if discovered_count == 1 {
+                first_discovered = Some(child_dir.clone());
+            }
+            match on_profile_found(discovered_count, &child_dir)? {
+                RamenProfileWalkAction::ContinueWalk => continue,
+                RamenProfileWalkAction::StopWalk => {
+                    return Ok(RamenProfileWalkSummary {
+                        discovered_profile_count: discovered_count,
+                        first_discovered_profile_dir: first_discovered,
+                    });
+                }
+            }
+        }
+
+        if stack_depth < RAMEN_PROFILE_WALK_MAX_DEPTH {
+            let Ok(child_rd) = fs::read_dir(child_str) else {
+                continue;
+            };
+            let mut child_buf = [0u8; RAMEN_ABSOLUTE_PATH_MAX_BYTES];
+            let Ok(child_len) = append_stack_bytes_checked(
+                &mut child_buf,
+                0,
+                child_str.as_bytes(),
+                RamenError::ConfigPathTooLong,
+            ) else {
+                continue;
+            };
+            if let Some(next_slot) = dir_stack.get_mut(stack_depth) {
+                *next_slot = Some(ProfileWalkStackFrame {
+                    dir_entries: child_rd,
+                    dir_path_bytes: child_buf,
+                    dir_path_len: child_len,
+                });
+                stack_depth = stack_depth
+                    .checked_add(1)
+                    .ok_or(RamenError::ProfileDirectoryReadFailed)?;
+            }
         }
     }
-    Ok(list)
+
+    #[cfg(debug_assertions)]
+    eprintln!(
+        "RMN-{}: walk_profile_directories_streaming: step budget exhausted ({} steps)",
+        RamenError::ProfileDirectoryReadFailed.ramen_error_code(),
+        RAMEN_PROFILE_WALK_MAX_STEPS
+    );
+    Err(RamenError::ProfileDirectoryReadFailed)
 }
 
-/// Resolution result for `--user-profile <ABS_PATH>`: either directly a single
-/// profile directory (containing `ramen.toml`) or a parent directory containing
-/// `profiles/local_users/`.
-#[cfg_attr(any(test, debug_assertions), derive(Debug))]
-pub enum RamenUserProfileTarget {
-    SingleProfileDirectory(RamenAbsolutePath),
-    ProfileRootCandidates(RamenDiscoveredProfileList),
-}
+/// Pass 2 of the two-pass streaming profile selector: walks `search_root` with the
+/// exact same bounded traversal as `walk_profile_directories_streaming`, stops
+/// immediately at `one_based_selection`, and returns that single `RamenAbsolutePath`.
+pub fn select_nth_profile_directory_from_walk(
+    search_root: &RamenAbsolutePath,
+    one_based_selection: usize,
+) -> Result<RamenAbsolutePath, RamenError> {
+    if one_based_selection == 0 {
+        #[cfg(debug_assertions)]
+        eprintln!(
+            "RMN-{}: select_nth_profile_directory_from_walk: selection 0 is invalid",
+            RamenError::ProfileSelectionInvalid.ramen_error_code()
+        );
+        return Err(RamenError::ProfileSelectionInvalid);
+    }
 
-/// Resolves the path passed to `--user-profile <ABS_PATH>`.
-pub fn resolve_user_profile_argument(
-    arg_path: &RamenAbsolutePath,
-) -> Result<RamenUserProfileTarget, RamenError> {
-    let arg_str = arg_path.read_absolute_path_str()?;
-    let meta = match fs::symlink_metadata(arg_str) {
-        Ok(m) => m,
-        Err(io_err) if io_err.kind() == ErrorKind::NotFound => {
-            return Err(RamenError::ProfileNotFound);
+    let mut selected_profile_dir: Option<RamenAbsolutePath> = None;
+    let _summary =
+        walk_profile_directories_streaming(search_root, |one_based_idx, profile_dir| {
+            if one_based_idx == one_based_selection {
+                selected_profile_dir = Some(profile_dir.clone());
+                return Ok(RamenProfileWalkAction::StopWalk);
+            }
+            Ok(RamenProfileWalkAction::ContinueWalk)
+        })?;
+
+    match selected_profile_dir {
+        Some(dir) => Ok(dir),
+        None => {
+            #[cfg(debug_assertions)]
+            eprintln!(
+                "RMN-{}: select_nth_profile_directory_from_walk: selection {} out of range",
+                RamenError::ProfileSelectionInvalid.ramen_error_code(),
+                one_based_selection
+            );
+            Err(RamenError::ProfileSelectionInvalid)
         }
-        Err(_) => return Err(RamenError::ProfileDirectoryReadFailed),
-    };
-    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-        return Err(RamenError::ProfileNotFound);
     }
-
-    let direct_toml = build_profile_config_toml_path(arg_path)?;
-    if let Ok(toml_meta) = fs::symlink_metadata(direct_toml.read_absolute_path_str()?)
-        && !toml_meta.file_type().is_symlink()
-        && toml_meta.file_type().is_file()
-    {
-        return Ok(RamenUserProfileTarget::SingleProfileDirectory(
-            arg_path.clone(),
-        ));
-    }
-
-    let discovered = discover_local_user_profile_directories(arg_path)?;
-    if discovered.read_discovered_profile_count() == 0 {
-        return Err(RamenError::ProfileNotFound);
-    }
-    Ok(RamenUserProfileTarget::ProfileRootCandidates(discovered))
 }
 
 fn build_peer_toml_key_in_buffer<'a>(
@@ -2614,60 +2708,6 @@ fn read_os_entropy_pad_line(
         .map_err(|_| RamenError::EntropySourceReadFailed)
 }
 
-// /// Generates a bounded hierarchical 4-byte OTP padset where every `line_NNN`
-// /// holds `128` bytes of `/dev/urandom` entropy.
-// pub fn generate_ramen_otp_padset(
-//     padset_root: &RamenAbsolutePath,
-//     max_bounds: RamenPadLineIndex,
-// ) -> Result<u32, RamenError> {
-//     let root_str = padset_root.read_absolute_path_str()?;
-//     let [max_nest0, max_pad, max_page, max_line] = max_bounds.read_pad_index_bytes()?;
-//
-//     let mut entropy_file =
-//         File::open(RAMEN_ENTROPY_SOURCE_PATH).map_err(|_| RamenError::EntropySourceOpenFailed)?;
-//     if fs::create_dir_all(root_str).is_err() {
-//         return Err(RamenError::PadDirectoryCreateFailed);
-//     }
-//
-//     let mut line_path_buf = [0u8; RAMEN_LINE_FILE_PATH_MAX_BYTES];
-//     let mut entropy_line = [0u8; RAMEN_PAD_LINE_SIZE];
-//     let mut lines_created: u32 = 0;
-//
-//     for nest0 in 0..=max_nest0 {
-//         for pad in 0..=max_pad {
-//             for page in 0..=max_page {
-//                 let first_idx = RamenPadLineIndex::from_pad_index_bytes([nest0, pad, page, 0]);
-//                 let first_str =
-//                     build_pad_line_file_path_in_buffer(padset_root, first_idx, &mut line_path_buf)?;
-//                 let page_dir = Path::new(first_str)
-//                     .parent()
-//                     .ok_or(RamenError::PadDirectoryCreateFailed)?;
-//                 if fs::create_dir_all(page_dir).is_err() {
-//                     return Err(RamenError::PadDirectoryCreateFailed);
-//                 }
-//
-//                 for line in 0..=max_line {
-//                     let line_idx =
-//                         RamenPadLineIndex::from_pad_index_bytes([nest0, pad, page, line]);
-//                     let line_str = build_pad_line_file_path_in_buffer(
-//                         padset_root,
-//                         line_idx,
-//                         &mut line_path_buf,
-//                     )?;
-//                     read_os_entropy_pad_line(&mut entropy_file, &mut entropy_line)?;
-//                     let mut line_file =
-//                         File::create(line_str).map_err(|_| RamenError::PadLineFileCreateFailed)?;
-//                     if line_file.write_all(&entropy_line).is_err() {
-//                         return Err(RamenError::PadLineFileCreateFailed);
-//                     }
-//                     lines_created = lines_created.saturating_add(1);
-//                 }
-//             }
-//         }
-//     }
-//     Ok(lines_created)
-// }
-
 /// Generates a 4-byte OTP send padset and writes the byte-identical share copy
 /// into `share_pad_root` in one bounded, zero-heap pass.
 pub fn generate_ramen_otp_padset_with_share_copy(
@@ -2755,52 +2795,6 @@ pub fn generate_ramen_otp_padset_with_share_copy(
     }
     Ok(lines_created)
 }
-
-// /// Copies a 4-byte padset directory tree iteratively (test-mode helper only; uses heap).
-// #[cfg(test)]
-// pub fn copy_ramen_otp_padset_directory(
-//     source_root: &RamenAbsolutePath,
-//     dest_root: &RamenAbsolutePath,
-// ) -> Result<u32, RamenError> {
-//     let src_str = source_root.read_absolute_path_str()?;
-//     let dst_str = dest_root.read_absolute_path_str()?;
-//     if src_str == dst_str {
-//         return Err(RamenError::ConfigTxAndRxPadPathsIdentical);
-//     }
-//
-//     let mut stack = vec![(
-//         std::path::PathBuf::from(src_str),
-//         std::path::PathBuf::from(dst_str),
-//     )];
-//     let mut copied_files: u32 = 0;
-//     const MAX_COPY_DIRS: usize = 100_000;
-//     let mut dirs_visited: usize = 0;
-//
-//     while let Some((cur_src, cur_dst)) = stack.pop() {
-//         dirs_visited = match dirs_visited.checked_add(1) {
-//             Some(n) if n <= MAX_COPY_DIRS => n,
-//             _ => return Err(RamenError::PadCopyFailed),
-//         };
-//         if fs::create_dir_all(&cur_dst).is_err() {
-//             return Err(RamenError::PadCopyFailed);
-//         }
-//         let entries = fs::read_dir(&cur_src).map_err(|_| RamenError::PadCopyFailed)?;
-//         for entry_res in entries {
-//             let entry = entry_res.map_err(|_| RamenError::PadCopyFailed)?;
-//             let file_type = entry.file_type().map_err(|_| RamenError::PadCopyFailed)?;
-//             let target_path = cur_dst.join(entry.file_name());
-//             if file_type.is_dir() {
-//                 stack.push((entry.path(), target_path));
-//             } else if file_type.is_file() {
-//                 if fs::copy(entry.path(), target_path).is_err() {
-//                     return Err(RamenError::PadCopyFailed);
-//                 }
-//                 copied_files = copied_files.saturating_add(1);
-//             }
-//         }
-//     }
-//     Ok(copied_files)
-// }
 
 fn find_lowest_numbered_entry_in_dir(
     dir_path: &Path,
@@ -4725,48 +4719,93 @@ mod ramen_otp_tests {
     }
 
     #[test]
-    fn rmn_profile_discovery_sorts_valid_profiles_and_ignores_incomplete_dirs() {
-        let tmp = TempDirGuardForTests::create_temp_dir("discover_profiles");
+    fn rmn_streaming_profile_walk_finds_prunes_and_selects_nth_profile() {
+        let tmp = TempDirGuardForTests::create_temp_dir("stream_walk_profiles");
         let base_abs =
             RamenAbsolutePath::parse_absolute_path_text(tmp.dir_path.to_str().unwrap()).unwrap();
-        assert_eq!(
-            discover_local_user_profile_directories(&base_abs)
-                .unwrap()
-                .read_discovered_profile_count(),
-            0
+
+        // Empty directory finds 0 profiles.
+        let empty_summary = walk_profile_directories_streaming(&base_abs, |_, _| {
+            Ok(RamenProfileWalkAction::ContinueWalk)
+        })
+        .unwrap();
+        assert_eq!(empty_summary.read_walk_discovered_profile_count(), 0);
+        assert!(
+            empty_summary
+                .borrow_first_discovered_profile_dir()
+                .is_none()
         );
 
-        let local_users = tmp.dir_path.join("profiles/local_users");
-        fs::create_dir_all(local_users.join("bob")).unwrap();
-        fs::create_dir_all(local_users.join("alice")).unwrap();
-        fs::create_dir_all(local_users.join("empty_dir")).unwrap();
-        fs::write(local_users.join("bob/ramen.toml"), "self_name = \"bob\"\n").unwrap();
-        fs::write(
-            local_users.join("alice/ramen.toml"),
-            "self_name = \"alice\"\n",
+        // Missing directory returns ProfileNotFound (119).
+        let missing_abs = RamenAbsolutePath::parse_absolute_path_text(
+            tmp.dir_path.join("does_not_exist").to_str().unwrap(),
         )
         .unwrap();
+        let missing_err = walk_profile_directories_streaming(&missing_abs, |_, _| {
+            Ok(RamenProfileWalkAction::ContinueWalk)
+        })
+        .unwrap_err();
+        assert_eq!(missing_err, RamenError::ProfileNotFound);
+        assert_eq!(missing_err.ramen_error_code(), 119);
 
-        let found = discover_local_user_profile_directories(&base_abs).unwrap();
-        assert_eq!(found.read_discovered_profile_count(), 2);
+        // Create two valid profiles, one empty dir, and a nested fake toml inside a profile
+        // (which must be pruned and never reported).
+        let local_users = tmp.dir_path.join("profiles/local_users");
+        let alice_dir = local_users.join("alice");
+        let bob_dir = local_users.join("bob");
+        fs::create_dir_all(alice_dir.join("nested_sub")).unwrap();
+        fs::create_dir_all(&bob_dir).unwrap();
+        fs::create_dir_all(local_users.join("empty_dir")).unwrap();
+        fs::write(alice_dir.join("ramen.toml"), "self_name = \"alice\"\n").unwrap();
+        fs::write(alice_dir.join("nested_sub/ramen.toml"), "# pruned\n").unwrap();
+        fs::write(bob_dir.join("ramen.toml"), "self_name = \"bob\"\n").unwrap();
+
+        // Depth 0 direct profile check returns immediately with count 1.
+        let alice_abs =
+            RamenAbsolutePath::parse_absolute_path_text(alice_dir.to_str().unwrap()).unwrap();
+        let direct_summary = walk_profile_directories_streaming(&alice_abs, |_, _| {
+            Ok(RamenProfileWalkAction::ContinueWalk)
+        })
+        .unwrap();
+        assert_eq!(direct_summary.read_walk_discovered_profile_count(), 1);
         assert_eq!(
-            found
-                .borrow_discovered_profile_at(0)
-                .unwrap()
-                .borrow_profile_user_name()
-                .read_identity_name_str()
-                .unwrap(),
-            "alice"
+            direct_summary.borrow_first_discovered_profile_dir(),
+            Some(&alice_abs)
         );
+
+        // Pass 1 across base_abs finds exactly 2 profiles (ignoring empty_dir and nested_sub).
+        let mut seen_paths: Vec<String> = Vec::new();
+        let summary = walk_profile_directories_streaming(&base_abs, |idx, dir| {
+            assert_eq!(idx, seen_paths.len() + 1);
+            seen_paths.push(dir.read_absolute_path_str().unwrap().to_string());
+            Ok(RamenProfileWalkAction::ContinueWalk)
+        })
+        .unwrap();
+        assert_eq!(summary.read_walk_discovered_profile_count(), 2);
+        assert_eq!(seen_paths.len(), 2);
         assert_eq!(
-            found
-                .borrow_discovered_profile_at(1)
+            summary
+                .borrow_first_discovered_profile_dir()
                 .unwrap()
-                .borrow_profile_user_name()
-                .read_identity_name_str()
+                .read_absolute_path_str()
                 .unwrap(),
-            "bob"
+            seen_paths[0]
         );
+
+        // Pass 2 selects each index matching Pass 1.
+        let picked_1 = select_nth_profile_directory_from_walk(&base_abs, 1).unwrap();
+        let picked_2 = select_nth_profile_directory_from_walk(&base_abs, 2).unwrap();
+        assert_eq!(picked_1.read_absolute_path_str().unwrap(), seen_paths[0]);
+        assert_eq!(picked_2.read_absolute_path_str().unwrap(), seen_paths[1]);
+
+        // Out-of-range selections return ProfileSelectionInvalid (122).
+        let zero_err = select_nth_profile_directory_from_walk(&base_abs, 0).unwrap_err();
+        assert_eq!(zero_err, RamenError::ProfileSelectionInvalid);
+        assert_eq!(zero_err.ramen_error_code(), 122);
+
+        let oob_err = select_nth_profile_directory_from_walk(&base_abs, 3).unwrap_err();
+        assert_eq!(oob_err, RamenError::ProfileSelectionInvalid);
+        assert_eq!(oob_err.ramen_error_code(), 122);
     }
 
     #[test]
