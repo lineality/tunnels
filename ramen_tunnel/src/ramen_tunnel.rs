@@ -105,6 +105,7 @@ const RAMEN_SHARE_CLEANUP_MAX_OPERATIONS: usize = 500_000;
 const RAMEN_SHARE_MAX_FILE_BYTES: u64 = 16_777_216;
 
 pub const RAMEN_IDENTITY_NAME_MAX_BYTES: usize = 32;
+pub const RAMEN_DISPLAY_NAME_MAX_BYTES: usize = 48;
 const RAMEN_TOML_KEY_MAX_BYTES: usize = 48;
 const RAMEN_TOML_READ_CHUNK_BYTES: usize = 512;
 const RAMEN_TOML_MAX_BYTES_SCANNED: u64 = 1_048_576;
@@ -160,6 +161,7 @@ const _: () = {
     assert!(RAMEN_CONFIRMATION_RING_SLOTS == 64);
     assert!(RAMEN_ABSOLUTE_PATH_MAX_BYTES + 48 <= RAMEN_LINE_FILE_PATH_MAX_BYTES);
     assert!(RAMEN_TOML_MAX_LOOP_ITERATIONS == RAMEN_TOML_MAX_BYTES_SCANNED + 16);
+    assert!(RAMEN_DISPLAY_NAME_MAX_BYTES >= RAMEN_IDENTITY_NAME_MAX_BYTES);
 };
 
 // =============================================================================
@@ -234,6 +236,8 @@ pub enum RamenError {
     ConfigIpTypeInvalid = 124,
     ConfigIpv6InvalidFormat = 125,
     ConfigMixedIpFamiliesNotAllowed = 126,
+    ConfigDisplayNameInvalid = 127,
+    ConfigColorRgbInvalid = 128,
 
     TomlEmptyKey = 130,
     TomlOutputBufferZeroSized = 131,
@@ -297,6 +301,8 @@ pub enum RamenError {
     InternalTomlKeyBuildFailed = 409,
     InternalPoly1305ArithmeticFailed = 410,
     InternalIpAddressIntegrityFailed = 411,
+    InternalDisplayNameIntegrityFailed = 412,
+    InternalColorRgbIntegrityFailed = 413,
 }
 
 impl RamenError {
@@ -356,6 +362,8 @@ impl RamenError {
             | RamenError::ConfigIpTypeInvalid
             | RamenError::ConfigIpv6InvalidFormat
             | RamenError::ConfigMixedIpFamiliesNotAllowed
+            | RamenError::ConfigDisplayNameInvalid
+            | RamenError::ConfigColorRgbInvalid
             | RamenError::TomlEmptyKey
             | RamenError::TomlOutputBufferZeroSized
             | RamenError::TomlFileOpenFailed
@@ -406,7 +414,9 @@ impl RamenError {
             | RamenError::InternalPeerRosterFull
             | RamenError::InternalTomlKeyBuildFailed
             | RamenError::InternalPoly1305ArithmeticFailed
-            | RamenError::InternalIpAddressIntegrityFailed => false,
+            | RamenError::InternalIpAddressIntegrityFailed
+            | RamenError::InternalDisplayNameIntegrityFailed
+            | RamenError::InternalColorRgbIntegrityFailed => false,
         }
     }
 
@@ -466,7 +476,8 @@ impl std::fmt::Display for RamenError {
 mod ramen_validated_types {
     use super::{
         RAMEN_ABSOLUTE_PATH_MAX_BYTES, RAMEN_COLLABORATOR_ID_MAX, RAMEN_COLLABORATOR_ID_MIN,
-        RAMEN_IDENTITY_NAME_MAX_BYTES, RAMEN_INDEX_LOW6_MASK, RAMEN_MAX_PEERS, RamenError,
+        RAMEN_DISPLAY_NAME_MAX_BYTES, RAMEN_IDENTITY_NAME_MAX_BYTES, RAMEN_INDEX_LOW6_MASK,
+        RAMEN_MAX_PEERS, RamenError,
     };
 
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -806,6 +817,264 @@ mod ramen_validated_types {
         }
     }
 
+    /// Complement-rechecked UTF-8 TUI display name (supports Kanji, Kana, and ASCII).
+    ///
+    /// Separate from `RamenIdentityName` (strict ASCII `[A-Za-z0-9_-]`) so pad
+    /// directory paths stay filesystem-safe while TUI lanes can display UTF-8 names.
+    /// Rejects empty strings, lengths above `RAMEN_DISPLAY_NAME_MAX_BYTES`, control
+    /// characters (blocking terminal escape injection), and ASCII double quotes.
+    #[cfg_attr(any(test, debug_assertions), derive(Debug))]
+    #[derive(Copy, Clone, PartialEq, Eq)]
+    pub struct RamenDisplayName {
+        display_bytes: [u8; RAMEN_DISPLAY_NAME_MAX_BYTES],
+        display_bytes_complement: [u8; RAMEN_DISPLAY_NAME_MAX_BYTES],
+        display_len: usize,
+        display_len_complement: usize,
+    }
+
+    impl RamenDisplayName {
+        pub fn parse_display_name_text(name_text: &str) -> Result<RamenDisplayName, RamenError> {
+            let trimmed: &str = name_text.trim();
+            let bytes: &[u8] = trimmed.as_bytes();
+            if bytes.is_empty()
+                || bytes.len() > RAMEN_DISPLAY_NAME_MAX_BYTES
+                || trimmed.chars().any(|ch| ch.is_control() || ch == '"')
+            {
+                #[cfg(debug_assertions)]
+                eprintln!(
+                    "RMN-{}: parse_display_name_text rejected display name",
+                    RamenError::ConfigDisplayNameInvalid.ramen_error_code()
+                );
+                return Err(RamenError::ConfigDisplayNameInvalid);
+            }
+            let mut display_bytes = [0u8; RAMEN_DISPLAY_NAME_MAX_BYTES];
+            for (dst, &src) in display_bytes.iter_mut().zip(bytes.iter()) {
+                *dst = src;
+            }
+            let mut display_bytes_complement = [0u8; RAMEN_DISPLAY_NAME_MAX_BYTES];
+            for (cmp_slot, &b) in display_bytes_complement
+                .iter_mut()
+                .zip(display_bytes.iter())
+            {
+                *cmp_slot = !b;
+            }
+            let display_len: usize = bytes.len();
+            Ok(RamenDisplayName {
+                display_bytes,
+                display_bytes_complement,
+                display_len,
+                display_len_complement: !display_len,
+            })
+        }
+
+        pub fn from_identity_name(
+            identity: &RamenIdentityName,
+        ) -> Result<RamenDisplayName, RamenError> {
+            Self::parse_display_name_text(identity.read_identity_name_str()?)
+        }
+
+        pub fn recheck_display_name_integrity(&self) -> Result<(), RamenError> {
+            let len_ok: bool = (self.display_len == !self.display_len_complement)
+                && (1..=RAMEN_DISPLAY_NAME_MAX_BYTES).contains(&self.display_len);
+            let cmp_ok: bool = self
+                .display_bytes
+                .iter()
+                .zip(self.display_bytes_complement.iter())
+                .all(|(&b, &c)| b == !c);
+            let tail_ok: bool = self
+                .display_bytes
+                .iter()
+                .skip(self.display_len)
+                .all(|&b| b == 0);
+            let content_ok: bool = match self.display_bytes.get(..self.display_len) {
+                Some(active) => match std::str::from_utf8(active) {
+                    Ok(s) => s.chars().all(|ch| !ch.is_control() && ch != '"'),
+                    Err(_) => false,
+                },
+                None => false,
+            };
+            let intact: bool = len_ok && cmp_ok && tail_ok && content_ok;
+            #[cfg(all(debug_assertions, not(test)))]
+            debug_assert!(
+                intact,
+                "RMN-{}: recheck_display_name_integrity failed",
+                RamenError::InternalDisplayNameIntegrityFailed.ramen_error_code()
+            );
+            if !intact {
+                return Err(RamenError::InternalDisplayNameIntegrityFailed);
+            }
+            Ok(())
+        }
+
+        pub fn read_display_name_str(&self) -> Result<&str, RamenError> {
+            self.recheck_display_name_integrity()?;
+            let slice: &[u8] = match self.display_bytes.get(..self.display_len) {
+                Some(s) => s,
+                None => return Err(RamenError::InternalDisplayNameIntegrityFailed),
+            };
+            std::str::from_utf8(slice).map_err(|_| RamenError::InternalDisplayNameIntegrityFailed)
+        }
+    }
+
+    /// Complement-rechecked 24-bit RGB color configured in `ramen.toml` (`"R,G,B"`).
+    ///
+    /// Stored strictly as raw `u8` fields alongside their bitwise complements so
+    /// post-construction corruption is detected on every accessor read (`RMN-413`).
+    #[cfg_attr(any(test, debug_assertions), derive(Debug))]
+    #[derive(Copy, Clone, PartialEq, Eq)]
+    pub struct RamenRgbColor {
+        red_channel: u8,
+        green_channel: u8,
+        blue_channel: u8,
+        red_channel_complement: u8,
+        green_channel_complement: u8,
+        blue_channel_complement: u8,
+    }
+
+    impl RamenRgbColor {
+        pub const fn from_rgb_channels(
+            red_channel: u8,
+            green_channel: u8,
+            blue_channel: u8,
+        ) -> RamenRgbColor {
+            RamenRgbColor {
+                red_channel,
+                green_channel,
+                blue_channel,
+                red_channel_complement: !red_channel,
+                green_channel_complement: !green_channel,
+                blue_channel_complement: !blue_channel,
+            }
+        }
+
+        /// Parses a decimal `"R,G,B"` triplet (each component `0..=255`, no leading zeros
+        /// on multi-digit numbers; optional spaces around commas allowed).
+        pub fn parse_rgb_triplet_text(rgb_text: &str) -> Result<RamenRgbColor, RamenError> {
+            let mut channels: [u8; 3] = [0u8; 3];
+            let mut count: usize = 0;
+
+            for part in rgb_text.split(',') {
+                let bytes: &[u8] = part.trim().as_bytes();
+                if bytes.is_empty() || (bytes.len() > 1 && bytes.first() == Some(&b'0')) {
+                    #[cfg(debug_assertions)]
+                    eprintln!(
+                        "RMN-{}: parse_rgb_triplet_text invalid channel in {:?}",
+                        RamenError::ConfigColorRgbInvalid.ramen_error_code(),
+                        rgb_text
+                    );
+                    return Err(RamenError::ConfigColorRgbInvalid);
+                }
+                let mut acc: u16 = 0;
+                for &b in bytes.iter() {
+                    let digit: u16 = match char::from(b)
+                        .to_digit(10)
+                        .and_then(|v| u16::try_from(v).ok())
+                    {
+                        Some(d) => d,
+                        None => return Err(RamenError::ConfigColorRgbInvalid),
+                    };
+                    acc = match acc.checked_mul(10).and_then(|s| s.checked_add(digit)) {
+                        Some(next) if next <= u16::from(u8::MAX) => next,
+                        _ => return Err(RamenError::ConfigColorRgbInvalid),
+                    };
+                }
+                let slot: &mut u8 = match channels.get_mut(count) {
+                    Some(s) => s,
+                    None => return Err(RamenError::ConfigColorRgbInvalid),
+                };
+                *slot = u8::try_from(acc).map_err(|_| RamenError::ConfigColorRgbInvalid)?;
+                count = match count.checked_add(1) {
+                    Some(next) => next,
+                    None => return Err(RamenError::ConfigColorRgbInvalid),
+                };
+            }
+
+            if count != 3 {
+                #[cfg(debug_assertions)]
+                eprintln!(
+                    "RMN-{}: parse_rgb_triplet_text expected 3 channels in {:?}",
+                    RamenError::ConfigColorRgbInvalid.ramen_error_code(),
+                    rgb_text
+                );
+                return Err(RamenError::ConfigColorRgbInvalid);
+            }
+            let [r, g, b] = channels;
+            Ok(Self::from_rgb_channels(r, g, b))
+        }
+
+        pub fn recheck_rgb_color_integrity(&self) -> Result<(), RamenError> {
+            let intact: bool = (self.red_channel == !self.red_channel_complement)
+                && (self.green_channel == !self.green_channel_complement)
+                && (self.blue_channel == !self.blue_channel_complement);
+            #[cfg(all(debug_assertions, not(test)))]
+            debug_assert!(
+                intact,
+                "RMN-{}: recheck_rgb_color_integrity failed",
+                RamenError::InternalColorRgbIntegrityFailed.ramen_error_code()
+            );
+            if !intact {
+                return Err(RamenError::InternalColorRgbIntegrityFailed);
+            }
+            Ok(())
+        }
+
+        pub fn read_rgb_channels(&self) -> Result<(u8, u8, u8), RamenError> {
+            self.recheck_rgb_color_integrity()?;
+            Ok((self.red_channel, self.green_channel, self.blue_channel))
+        }
+    }
+
+    /// Validated TUI color palette loaded from `ramen.toml` (with balanced defaults).
+    #[cfg_attr(any(test, debug_assertions), derive(Debug))]
+    #[derive(Copy, Clone, PartialEq, Eq)]
+    pub struct RamenTuiColorPalette {
+        info_bar_fg_rgb: RamenRgbColor,
+        lane_text_settled_rgb: RamenRgbColor,
+        input_bar_fg_rgb: RamenRgbColor,
+    }
+
+    impl RamenTuiColorPalette {
+        /// Default palette: muted green-on-black info bar, brighter settled lane text,
+        /// and muted warm orange input prompt.
+        pub const fn default_ramen_tui_palette() -> RamenTuiColorPalette {
+            RamenTuiColorPalette {
+                info_bar_fg_rgb: RamenRgbColor::from_rgb_channels(28, 130, 42),
+                lane_text_settled_rgb: RamenRgbColor::from_rgb_channels(80, 215, 95),
+                input_bar_fg_rgb: RamenRgbColor::from_rgb_channels(195, 130, 60),
+            }
+        }
+
+        pub fn assemble_validated_tui_palette(
+            info_bar_fg_rgb: RamenRgbColor,
+            lane_text_settled_rgb: RamenRgbColor,
+            input_bar_fg_rgb: RamenRgbColor,
+        ) -> Result<RamenTuiColorPalette, RamenError> {
+            info_bar_fg_rgb.recheck_rgb_color_integrity()?;
+            lane_text_settled_rgb.recheck_rgb_color_integrity()?;
+            input_bar_fg_rgb.recheck_rgb_color_integrity()?;
+            Ok(RamenTuiColorPalette {
+                info_bar_fg_rgb,
+                lane_text_settled_rgb,
+                input_bar_fg_rgb,
+            })
+        }
+
+        pub fn read_info_bar_fg_rgb(&self) -> Result<RamenRgbColor, RamenError> {
+            self.info_bar_fg_rgb.recheck_rgb_color_integrity()?;
+            Ok(self.info_bar_fg_rgb)
+        }
+
+        pub fn read_lane_text_settled_rgb(&self) -> Result<RamenRgbColor, RamenError> {
+            self.lane_text_settled_rgb.recheck_rgb_color_integrity()?;
+            Ok(self.lane_text_settled_rgb)
+        }
+
+        pub fn read_input_bar_fg_rgb(&self) -> Result<RamenRgbColor, RamenError> {
+            self.input_bar_fg_rgb.recheck_rgb_color_integrity()?;
+            Ok(self.input_bar_fg_rgb)
+        }
+    }
+
     #[cfg_attr(any(test, debug_assertions), derive(Debug))]
     #[derive(Clone, PartialEq, Eq)]
     pub struct RamenAbsolutePath {
@@ -1110,6 +1379,7 @@ mod ramen_validated_types {
     #[derive(Clone, PartialEq, Eq)]
     pub struct RamenPeerConfigRecord {
         peer_name: RamenIdentityName,
+        peer_display_name: RamenDisplayName,
         peer_collaborator_id: RamenCollaboratorId,
         peer_endpoint: RamenEndpoint,
         peer_send_pad_root: RamenAbsolutePath,
@@ -1127,12 +1397,14 @@ mod ramen_validated_types {
         ///   strictly distinct paths so two directions never draw from the same OTP keystream.
         pub fn assemble_validated_peer_record(
             peer_name: RamenIdentityName,
+            peer_display_name: RamenDisplayName,
             peer_collaborator_id: RamenCollaboratorId,
             peer_endpoint: RamenEndpoint,
             peer_send_pad_root: RamenAbsolutePath,
             peer_receive_pad_root: RamenAbsolutePath,
         ) -> Result<RamenPeerConfigRecord, RamenError> {
             peer_name.recheck_identity_name_integrity()?;
+            peer_display_name.recheck_display_name_integrity()?;
             peer_collaborator_id.recheck_collaborator_id_integrity()?;
             let peer_addr = peer_endpoint.read_endpoint_socket_addr()?;
             if peer_addr.ip().is_unspecified() {
@@ -1150,6 +1422,7 @@ mod ramen_validated_types {
             }
             Ok(RamenPeerConfigRecord {
                 peer_name,
+                peer_display_name,
                 peer_collaborator_id,
                 peer_endpoint,
                 peer_send_pad_root,
@@ -1159,6 +1432,10 @@ mod ramen_validated_types {
 
         pub fn borrow_peer_name(&self) -> &RamenIdentityName {
             &self.peer_name
+        }
+
+        pub fn borrow_peer_display_name(&self) -> &RamenDisplayName {
+            &self.peer_display_name
         }
 
         pub fn read_peer_collaborator_id(&self) -> Result<RamenCollaboratorId, RamenError> {
@@ -1292,8 +1569,10 @@ mod ramen_validated_types {
     #[derive(Clone)]
     pub struct RamenAppConfig {
         local_self_name: RamenIdentityName,
+        local_self_display_name: RamenDisplayName,
         local_self_id: RamenCollaboratorId,
         local_self_endpoint: RamenEndpoint,
+        tui_color_palette: RamenTuiColorPalette,
         remote_peer_roster: RamenPeerRoster,
     }
 
@@ -1303,11 +1582,17 @@ mod ramen_validated_types {
         /// endpoint and every configured collaborator.
         pub fn assemble_validated_app_config(
             local_self_name: RamenIdentityName,
+            local_self_display_name: RamenDisplayName,
             local_self_id: RamenCollaboratorId,
             local_self_endpoint: RamenEndpoint,
+            tui_color_palette: RamenTuiColorPalette,
             remote_peer_roster: RamenPeerRoster,
         ) -> Result<RamenAppConfig, RamenError> {
             local_self_name.recheck_identity_name_integrity()?;
+            local_self_display_name.recheck_display_name_integrity()?;
+            let _info_rgb = tui_color_palette.read_info_bar_fg_rgb()?;
+            let _text_rgb = tui_color_palette.read_lane_text_settled_rgb()?;
+            let _input_rgb = tui_color_palette.read_input_bar_fg_rgb()?;
             let self_id_u8: u8 = local_self_id.read_collaborator_id_u8()?;
             let _addr = local_self_endpoint.read_endpoint_socket_addr()?;
             let local_family = local_self_endpoint.read_endpoint_ip_family()?;
@@ -1330,14 +1615,20 @@ mod ramen_validated_types {
             }
             Ok(RamenAppConfig {
                 local_self_name,
+                local_self_display_name,
                 local_self_id,
                 local_self_endpoint,
+                tui_color_palette,
                 remote_peer_roster,
             })
         }
 
         pub fn borrow_local_self_name(&self) -> &RamenIdentityName {
             &self.local_self_name
+        }
+
+        pub fn borrow_local_self_display_name(&self) -> &RamenDisplayName {
+            &self.local_self_display_name
         }
 
         pub fn read_local_self_id(&self) -> Result<RamenCollaboratorId, RamenError> {
@@ -1351,6 +1642,13 @@ mod ramen_validated_types {
 
         pub fn read_local_ip_protocol_family(&self) -> Result<RamenIpProtocolFamily, RamenError> {
             self.local_self_endpoint.read_endpoint_ip_family()
+        }
+
+        pub fn read_tui_color_palette(&self) -> Result<RamenTuiColorPalette, RamenError> {
+            let info_c = self.tui_color_palette.read_info_bar_fg_rgb()?;
+            let text_c = self.tui_color_palette.read_lane_text_settled_rgb()?;
+            let input_c = self.tui_color_palette.read_input_bar_fg_rgb()?;
+            RamenTuiColorPalette::assemble_validated_tui_palette(info_c, text_c, input_c)
         }
 
         pub fn borrow_remote_peer_roster(&self) -> &RamenPeerRoster {
@@ -1414,13 +1712,58 @@ mod ramen_validated_types {
             assert_eq!(err, RamenError::InternalPadIndexIntegrityFailed);
             assert_eq!(err.ramen_error_code(), 406);
         }
+
+        #[test]
+        fn rmn_read_identity_name_str_catches_corrupt_complement_with_code_403() {
+            let mut corrupt = RamenIdentityName::parse_identity_name_text("alice").unwrap();
+            corrupt.name_bytes[0] ^= 0x01;
+            let err = corrupt.read_identity_name_str().unwrap_err();
+            assert_eq!(err, RamenError::InternalIdentityNameIntegrityFailed);
+            assert_eq!(err.ramen_error_code(), 403);
+        }
+
+        #[test]
+        fn rmn_read_absolute_path_str_catches_corrupt_complement_with_code_404() {
+            let mut corrupt = RamenAbsolutePath::parse_absolute_path_text("/tmp/ramen").unwrap();
+            corrupt.path_len = 2;
+            let err = corrupt.read_absolute_path_str().unwrap_err();
+            assert_eq!(err, RamenError::InternalAbsolutePathIntegrityFailed);
+            assert_eq!(err.ramen_error_code(), 404);
+        }
+
+        #[test]
+        fn rmn_read_peer_roster_catches_corrupt_count_with_code_407() {
+            let mut corrupt = RamenPeerRoster::create_empty_ramen_peer_roster();
+            corrupt.peer_count = 3;
+            let err = corrupt.read_ramen_peer_count().unwrap_err();
+            assert_eq!(err, RamenError::InternalPeerRosterIntegrityFailed);
+            assert_eq!(err.ramen_error_code(), 407);
+        }
+
+        #[test]
+        fn rmn_read_display_name_str_catches_corrupt_complement_with_code_412() {
+            let mut corrupt = RamenDisplayName::parse_display_name_text("麺").unwrap();
+            corrupt.display_bytes[0] ^= 0x01;
+            let err = corrupt.read_display_name_str().unwrap_err();
+            assert_eq!(err, RamenError::InternalDisplayNameIntegrityFailed);
+            assert_eq!(err.ramen_error_code(), 412);
+        }
+
+        #[test]
+        fn rmn_read_rgb_channels_catches_corrupt_complement_with_code_413() {
+            let mut corrupt = RamenRgbColor::from_rgb_channels(80, 215, 95);
+            corrupt.green_channel ^= 0x01;
+            let err = corrupt.read_rgb_channels().unwrap_err();
+            assert_eq!(err, RamenError::InternalColorRgbIntegrityFailed);
+            assert_eq!(err.ramen_error_code(), 413);
+        }
     }
 }
 
 pub use ramen_validated_types::{
-    RamenAbsolutePath, RamenAppConfig, RamenCollaboratorId, RamenEndpoint, RamenIdentityName,
-    RamenIpAddress, RamenIpProtocolFamily, RamenPadLineIndex, RamenPeerConfigRecord,
-    RamenPeerRoster, RamenUdpPort,
+    RamenAbsolutePath, RamenAppConfig, RamenCollaboratorId, RamenDisplayName, RamenEndpoint,
+    RamenIdentityName, RamenIpAddress, RamenIpProtocolFamily, RamenPadLineIndex,
+    RamenPeerConfigRecord, RamenPeerRoster, RamenRgbColor, RamenTuiColorPalette, RamenUdpPort,
 };
 
 // =============================================================================
@@ -2458,6 +2801,16 @@ pub fn load_ramen_app_config_from_toml(
     let self_name =
         RamenIdentityName::parse_identity_name_text(self_name_raw.read_scanned_toml_str()?)?;
 
+    let self_display_name: RamenDisplayName = match scan_optional_unique_toml_field_no_heap::<
+        RAMEN_DISPLAY_NAME_MAX_BYTES,
+    >(config_path, "self_display_name")?
+    {
+        Some(raw_display) => {
+            RamenDisplayName::parse_display_name_text(raw_display.read_scanned_toml_str()?)?
+        }
+        None => RamenDisplayName::from_identity_name(&self_name)?,
+    };
+
     let self_id_raw: ScannedTomlFieldValue<8> =
         scan_unique_toml_field_no_heap(config_path, "self_id")?;
     let self_id = RamenCollaboratorId::parse_collaborator_id_decimal_text(
@@ -2475,6 +2828,34 @@ pub fn load_ramen_app_config_from_toml(
         RamenUdpPort::parse_udp_port_decimal_text(self_port_raw.read_scanned_toml_str()?)?;
     let self_endpoint = RamenEndpoint::assemble_validated_endpoint(self_ip, self_port)?;
 
+    let default_palette = RamenTuiColorPalette::default_ramen_tui_palette();
+    let tui_info_rgb: RamenRgbColor =
+        match scan_optional_unique_toml_field_no_heap::<24>(config_path, "tui_info_rgb")? {
+            Some(raw_rgb) => {
+                RamenRgbColor::parse_rgb_triplet_text(raw_rgb.read_scanned_toml_str()?)?
+            }
+            None => default_palette.read_info_bar_fg_rgb()?,
+        };
+    let tui_text_rgb: RamenRgbColor =
+        match scan_optional_unique_toml_field_no_heap::<24>(config_path, "tui_text_rgb")? {
+            Some(raw_rgb) => {
+                RamenRgbColor::parse_rgb_triplet_text(raw_rgb.read_scanned_toml_str()?)?
+            }
+            None => default_palette.read_lane_text_settled_rgb()?,
+        };
+    let tui_input_rgb: RamenRgbColor =
+        match scan_optional_unique_toml_field_no_heap::<24>(config_path, "tui_input_rgb")? {
+            Some(raw_rgb) => {
+                RamenRgbColor::parse_rgb_triplet_text(raw_rgb.read_scanned_toml_str()?)?
+            }
+            None => default_palette.read_input_bar_fg_rgb()?,
+        };
+    let tui_color_palette = RamenTuiColorPalette::assemble_validated_tui_palette(
+        tui_info_rgb,
+        tui_text_rgb,
+        tui_input_rgb,
+    )?;
+
     let peer_count_raw: ScannedTomlFieldValue<8> =
         scan_unique_toml_field_no_heap(config_path, "peer_count")?;
     let peer_count: usize = match peer_count_raw.read_scanned_toml_str()?.parse::<usize>() {
@@ -2491,6 +2872,17 @@ pub fn load_ramen_app_config_from_toml(
             scan_unique_toml_field_no_heap(config_path, k)?;
         let peer_name =
             RamenIdentityName::parse_identity_name_text(raw_name.read_scanned_toml_str()?)?;
+
+        let k = build_peer_toml_key_in_buffer(peer_num, b"display_name", &mut key_buf)?;
+        let peer_display_name: RamenDisplayName = match scan_optional_unique_toml_field_no_heap::<
+            RAMEN_DISPLAY_NAME_MAX_BYTES,
+        >(config_path, k)?
+        {
+            Some(raw_display) => {
+                RamenDisplayName::parse_display_name_text(raw_display.read_scanned_toml_str()?)?
+            }
+            None => RamenDisplayName::from_identity_name(&peer_name)?,
+        };
 
         let k = build_peer_toml_key_in_buffer(peer_num, b"id", &mut key_buf)?;
         let raw_id: ScannedTomlFieldValue<8> = scan_unique_toml_field_no_heap(config_path, k)?;
@@ -2533,6 +2925,7 @@ pub fn load_ramen_app_config_from_toml(
         let peer_endpoint = RamenEndpoint::assemble_validated_endpoint(peer_ip, peer_port)?;
         let peer_record = RamenPeerConfigRecord::assemble_validated_peer_record(
             peer_name,
+            peer_display_name,
             peer_id,
             peer_endpoint,
             peer_send_pad,
@@ -2541,7 +2934,14 @@ pub fn load_ramen_app_config_from_toml(
         peer_roster.append_ramen_peer_record(peer_record)?;
     }
 
-    RamenAppConfig::assemble_validated_app_config(self_name, self_id, self_endpoint, peer_roster)
+    RamenAppConfig::assemble_validated_app_config(
+        self_name,
+        self_display_name,
+        self_id,
+        self_endpoint,
+        tui_color_palette,
+        peer_roster,
+    )
 }
 
 /// Writes a validated `RamenAppConfig` out to `<profile_dir>/ramen.toml`.
@@ -2564,31 +2964,58 @@ pub fn write_ramen_app_config_to_toml(
     let self_name = app_config
         .borrow_local_self_name()
         .read_identity_name_str()?;
+    let self_display_name = app_config
+        .borrow_local_self_display_name()
+        .read_display_name_str()?;
     let self_id = app_config.read_local_self_id()?.read_collaborator_id_u8()?;
     let self_addr: SocketAddr = app_config
         .borrow_local_self_endpoint()
         .read_endpoint_socket_addr()?;
+    let palette = app_config.read_tui_color_palette()?;
+    let (info_r, info_g, info_b) = palette.read_info_bar_fg_rgb()?.read_rgb_channels()?;
+    let (text_r, text_g, text_b) = palette.read_lane_text_settled_rgb()?.read_rgb_channels()?;
+    let (input_r, input_g, input_b) = palette.read_input_bar_fg_rgb()?.read_rgb_channels()?;
     let roster = app_config.borrow_remote_peer_roster();
     let peer_count = roster.read_ramen_peer_count()?;
 
     if writeln!(
         file,
         "# Ramen OTP-UDP Tunnel Local-User Profile Configuration\n\
-         # Pad directories are resolved canonically relative to this profile directory:\n\
-         #   send pad:    <profile_dir>/{self_name}_to_<peer>_pad/\n\
-         #   receive pad: <profile_dir>/remote_collab/<peer>/<peer>_to_{self_name}_pad/\n\
-         ip_type = \"{ip_type}\"\n\
-         self_name = \"{self_name}\"\n\
-         self_id = {self_id}\n\
-         {self_ip_key} = \"{self_ip}\"\n\
-         self_port = {self_port}\n\
-         peer_count = {peer_count}\n",
+             # Pad directories are resolved canonically relative to this profile directory:\n\
+             #   send pad:    <profile_dir>/{self_name}_to_<peer>_pad/\n\
+             #   receive pad: <profile_dir>/remote_collab/<peer>/<peer>_to_{self_name}_pad/\n\
+             ip_type = \"{ip_type}\"\n\
+             self_name = \"{self_name}\"\n\
+             self_display_name = \"{self_display_name}\"\n\
+             self_id = {self_id}\n\
+             {self_ip_key} = \"{self_ip}\"\n\
+             self_port = {self_port}\n\
+             \n\
+             # Optional TUI colors (R,G,B each 0..=255):\n\
+             #   tui_info_rgb  = info bar text on black background\n\
+             #   tui_text_rgb  = main vertical lane settled text\n\
+             #   tui_input_rgb = bottom text-input bar\n\
+             tui_info_rgb = \"{info_r},{info_g},{info_b}\"\n\
+             tui_text_rgb = \"{text_r},{text_g},{text_b}\"\n\
+             tui_input_rgb = \"{input_r},{input_g},{input_b}\"\n\
+             \n\
+             peer_count = {peer_count}\n",
         ip_type = ip_family.read_ip_type_toml_str(),
         self_name = self_name,
+        self_display_name = self_display_name,
         self_id = self_id,
         self_ip_key = self_ip_key,
         self_ip = self_addr.ip(),
         self_port = self_addr.port(),
+        info_r = info_r,
+        info_g = info_g,
+        info_b = info_b,
+        text_r = text_r,
+        text_g = text_g,
+        text_b = text_b,
+        input_r = input_r,
+        input_g = input_g,
+        input_b = input_b,
         peer_count = peer_count
     )
     .is_err()
@@ -2605,11 +3032,13 @@ pub fn write_ramen_app_config_to_toml(
         if writeln!(
             file,
             "peer_{n}_name = \"{name}\"\n\
-             peer_{n}_id = {id}\n\
-             peer_{n}_{ip_suffix} = \"{ip}\"\n\
-             peer_{n}_port = {port}\n",
+                 peer_{n}_display_name = \"{display_name}\"\n\
+                 peer_{n}_id = {id}\n\
+                 peer_{n}_{ip_suffix} = \"{ip}\"\n\
+                 peer_{n}_port = {port}\n",
             n = peer_num,
             name = peer.borrow_peer_name().read_identity_name_str()?,
+            display_name = peer.borrow_peer_display_name().read_display_name_str()?,
             id = peer
                 .read_peer_collaborator_id()?
                 .read_collaborator_id_u8()?,
@@ -4371,6 +4800,7 @@ mod ramen_otp_tests {
 
         let peer = RamenPeerConfigRecord::assemble_validated_peer_record(
             RamenIdentityName::parse_identity_name_text("bob").unwrap(),
+            RamenDisplayName::parse_display_name_text("麺客").unwrap(),
             RamenCollaboratorId::parse_collaborator_id_u8(2).unwrap(),
             RamenEndpoint::assemble_validated_endpoint(
                 RamenIpAddress::parse_ipv4_dotted_quad_text("127.0.0.1").unwrap(),
@@ -4383,14 +4813,22 @@ mod ramen_otp_tests {
         .unwrap();
         let mut roster = RamenPeerRoster::create_empty_ramen_peer_roster();
         roster.append_ramen_peer_record(peer).unwrap();
+        let custom_palette = RamenTuiColorPalette::assemble_validated_tui_palette(
+            RamenRgbColor::parse_rgb_triplet_text("30, 120, 40").unwrap(),
+            RamenRgbColor::parse_rgb_triplet_text("90,225,105").unwrap(),
+            RamenRgbColor::parse_rgb_triplet_text("200,135,65").unwrap(),
+        )
+        .unwrap();
         let app_cfg = RamenAppConfig::assemble_validated_app_config(
             RamenIdentityName::parse_identity_name_text("alice").unwrap(),
+            RamenDisplayName::parse_display_name_text("店主").unwrap(),
             RamenCollaboratorId::parse_collaborator_id_u8(1).unwrap(),
             RamenEndpoint::assemble_validated_endpoint(
                 RamenIpAddress::parse_ipv4_dotted_quad_text("127.0.0.1").unwrap(),
                 RamenUdpPort::parse_udp_port_decimal_text("41001").unwrap(),
             )
             .unwrap(),
+            custom_palette,
             roster,
         )
         .unwrap();
@@ -4404,6 +4842,24 @@ mod ramen_otp_tests {
                 .unwrap(),
             "alice"
         );
+        assert_eq!(
+            loaded
+                .borrow_local_self_display_name()
+                .read_display_name_str()
+                .unwrap(),
+            "店主"
+        );
+        assert_eq!(
+            loaded
+                .borrow_remote_peer_roster()
+                .borrow_peer_record_at_slot(0)
+                .unwrap()
+                .borrow_peer_display_name()
+                .read_display_name_str()
+                .unwrap(),
+            "麺客"
+        );
+        assert_eq!(loaded.read_tui_color_palette().unwrap(), custom_palette);
 
         let mut raw = fs::read_to_string(&cfg_file).unwrap();
         raw.push_str("\nself_port = 49999\n");
@@ -4660,8 +5116,11 @@ mod ramen_otp_tests {
         let send_a = build_canonical_send_pad_path(&dir_a_abs, &alice, &bob).unwrap();
         let recv_a = build_canonical_receive_pad_path(&dir_a_abs, &alice, &bob).unwrap();
 
+        let bob_display = RamenDisplayName::from_identity_name(&bob).unwrap();
+        let alice_display = RamenDisplayName::from_identity_name(&alice).unwrap();
         let peer = RamenPeerConfigRecord::assemble_validated_peer_record(
             bob,
+            bob_display,
             RamenCollaboratorId::parse_collaborator_id_u8(2).unwrap(),
             RamenEndpoint::assemble_validated_endpoint(
                 RamenIpAddress::parse_ipv4_dotted_quad_text("127.0.0.1").unwrap(),
@@ -4676,12 +5135,14 @@ mod ramen_otp_tests {
         roster.append_ramen_peer_record(peer).unwrap();
         let cfg = RamenAppConfig::assemble_validated_app_config(
             alice,
+            alice_display,
             RamenCollaboratorId::parse_collaborator_id_u8(1).unwrap(),
             RamenEndpoint::assemble_validated_endpoint(
                 RamenIpAddress::parse_ipv4_dotted_quad_text("127.0.0.1").unwrap(),
                 RamenUdpPort::parse_udp_port_decimal_text("41001").unwrap(),
             )
             .unwrap(),
+            RamenTuiColorPalette::default_ramen_tui_palette(),
             roster,
         )
         .unwrap();
@@ -4873,8 +5334,14 @@ mod ramen_otp_tests {
         )
         .unwrap();
 
+        let bob_id_name = RamenIdentityName::parse_identity_name_text("bob").unwrap();
+        let bob_disp = RamenDisplayName::from_identity_name(&bob_id_name).unwrap();
+        let alice_id_name = RamenIdentityName::parse_identity_name_text("alice").unwrap();
+        let alice_disp = RamenDisplayName::from_identity_name(&alice_id_name).unwrap();
+
         let bad_unspec = RamenPeerConfigRecord::assemble_validated_peer_record(
-            RamenIdentityName::parse_identity_name_text("bob").unwrap(),
+            bob_id_name,
+            bob_disp,
             RamenCollaboratorId::parse_collaborator_id_u8(2).unwrap(),
             RamenEndpoint::assemble_validated_endpoint(
                 RamenIpAddress::parse_ipv6_text("::").unwrap(),
@@ -4889,7 +5356,8 @@ mod ramen_otp_tests {
         assert_eq!(bad_unspec.ramen_error_code(), 123);
 
         let peer = RamenPeerConfigRecord::assemble_validated_peer_record(
-            RamenIdentityName::parse_identity_name_text("bob").unwrap(),
+            bob_id_name,
+            bob_disp,
             RamenCollaboratorId::parse_collaborator_id_u8(2).unwrap(),
             RamenEndpoint::assemble_validated_endpoint(
                 RamenIpAddress::parse_ipv6_text("2001:db8::2").unwrap(),
@@ -4904,13 +5372,15 @@ mod ramen_otp_tests {
         roster.append_ramen_peer_record(peer).unwrap();
 
         let mixed_err = RamenAppConfig::assemble_validated_app_config(
-            RamenIdentityName::parse_identity_name_text("alice").unwrap(),
+            alice_id_name,
+            alice_disp,
             RamenCollaboratorId::parse_collaborator_id_u8(1).unwrap(),
             RamenEndpoint::assemble_validated_endpoint(
                 RamenIpAddress::parse_ipv4_dotted_quad_text("0.0.0.0").unwrap(),
                 RamenUdpPort::parse_udp_port_decimal_text("41001").unwrap(),
             )
             .unwrap(),
+            RamenTuiColorPalette::default_ramen_tui_palette(),
             roster.clone(),
         )
         .unwrap_err();
@@ -4918,13 +5388,15 @@ mod ramen_otp_tests {
         assert_eq!(mixed_err.ramen_error_code(), 126);
 
         let v6_cfg = RamenAppConfig::assemble_validated_app_config(
-            RamenIdentityName::parse_identity_name_text("alice").unwrap(),
+            alice_id_name,
+            alice_disp,
             RamenCollaboratorId::parse_collaborator_id_u8(1).unwrap(),
             RamenEndpoint::assemble_validated_endpoint(
                 RamenIpAddress::parse_ipv6_text("::").unwrap(),
                 RamenUdpPort::parse_udp_port_decimal_text("41001").unwrap(),
             )
             .unwrap(),
+            RamenTuiColorPalette::default_ramen_tui_palette(),
             roster,
         )
         .unwrap();
@@ -4980,5 +5452,367 @@ mod ramen_otp_tests {
             assert_eq!(err.ramen_error_code(), 308);
             assert_eq!(fs::read(&target).unwrap(), b"SAFE");
         }
+    }
+
+    #[test]
+    fn rmn_display_name_accepts_utf8_and_rejects_empty_control_quote_oversized_with_code_127() {
+        let valid = RamenDisplayName::parse_display_name_text("海老天そば").unwrap();
+        assert_eq!(valid.read_display_name_str().unwrap(), "海老天そば");
+
+        for bad in ["", "   ", "bad\"quote", "bad\nline", "bad\x1besc"] {
+            let err = RamenDisplayName::parse_display_name_text(bad).unwrap_err();
+            assert_eq!(err, RamenError::ConfigDisplayNameInvalid);
+            assert_eq!(err.ramen_error_code(), 127);
+        }
+
+        let too_long = "麺".repeat(17); // 51 bytes > RAMEN_DISPLAY_NAME_MAX_BYTES (48)
+        let err = RamenDisplayName::parse_display_name_text(&too_long).unwrap_err();
+        assert_eq!(err, RamenError::ConfigDisplayNameInvalid);
+        assert_eq!(err.ramen_error_code(), 127);
+    }
+
+    #[test]
+    fn rmn_rgb_color_parses_valid_and_rejects_invalid_triplets_with_code_128() {
+        let parsed = RamenRgbColor::parse_rgb_triplet_text("0, 128, 255").unwrap();
+        assert_eq!(parsed.read_rgb_channels().unwrap(), (0, 128, 255));
+
+        for bad in ["", "1,2", "1,2,3,4", "256,0,0", "01,2,3", "-1,2,3", "a,b,c"] {
+            let err = RamenRgbColor::parse_rgb_triplet_text(bad).unwrap_err();
+            assert_eq!(err, RamenError::ConfigColorRgbInvalid);
+            assert_eq!(err.ramen_error_code(), 128);
+        }
+    }
+
+    #[test]
+    fn rmn_toml_loader_defaults_missing_display_names_and_palette_cleanly() {
+        let tmp = TempDirGuardForTests::create_temp_dir("toml_legacy_defaults");
+        let cfg_file = tmp.dir_path.join("ramen.toml");
+        fs::write(
+            &cfg_file,
+            "self_name = \"alice\"\n\
+                         self_id = 1\n\
+                         self_ip4 = \"127.0.0.1\"\n\
+                         self_port = 41001\n\
+                         peer_count = 1\n\
+                         peer_1_name = \"bob\"\n\
+                         peer_1_id = 2\n\
+                         peer_1_ip4 = \"127.0.0.1\"\n\
+                         peer_1_port = 41002\n",
+        )
+        .unwrap();
+
+        let cfg_abs =
+            RamenAbsolutePath::parse_absolute_path_text(cfg_file.to_str().unwrap()).unwrap();
+        let loaded = load_ramen_app_config_from_toml(&cfg_abs).unwrap();
+        assert_eq!(
+            loaded
+                .borrow_local_self_display_name()
+                .read_display_name_str()
+                .unwrap(),
+            "alice"
+        );
+        assert_eq!(
+            loaded
+                .borrow_remote_peer_roster()
+                .borrow_peer_record_at_slot(0)
+                .unwrap()
+                .borrow_peer_display_name()
+                .read_display_name_str()
+                .unwrap(),
+            "bob"
+        );
+        assert_eq!(
+            loaded.read_tui_color_palette().unwrap(),
+            RamenTuiColorPalette::default_ramen_tui_palette()
+        );
+    }
+
+    #[test]
+    fn rmn_ipv4_and_ipv6_validation_rejects_malformed_inputs_with_exact_codes() {
+        assert_eq!(
+            RamenIpAddress::parse_ipv4_dotted_quad_text("127.0.a.1")
+                .unwrap_err()
+                .ramen_error_code(),
+            101
+        );
+        assert_eq!(
+            RamenIpAddress::parse_ipv4_dotted_quad_text("127..0.1")
+                .unwrap_err()
+                .ramen_error_code(),
+            102
+        );
+        assert_eq!(
+            RamenIpAddress::parse_ipv4_dotted_quad_text("127.01.0.1")
+                .unwrap_err()
+                .ramen_error_code(),
+            103
+        );
+        assert_eq!(
+            RamenIpAddress::parse_ipv4_dotted_quad_text("127.0.0.256")
+                .unwrap_err()
+                .ramen_error_code(),
+            104
+        );
+        assert_eq!(
+            RamenIpAddress::parse_ipv4_dotted_quad_text("127.0.0")
+                .unwrap_err()
+                .ramen_error_code(),
+            105
+        );
+        assert_eq!(
+            RamenIpProtocolFamily::parse_ip_type_text("ipv5")
+                .unwrap_err()
+                .ramen_error_code(),
+            124
+        );
+        for bad_v6 in ["", "[2001:db8::1]", "fe80::1%eth0", "not_ipv6"] {
+            assert_eq!(
+                RamenIpAddress::parse_ipv6_text(bad_v6)
+                    .unwrap_err()
+                    .ramen_error_code(),
+                125
+            );
+        }
+    }
+
+    #[test]
+    fn rmn_port_identity_path_and_id_validation_reject_invalid_inputs_with_exact_codes() {
+        for bad_port in ["", "0", "080", "70000", "abc"] {
+            assert_eq!(
+                RamenUdpPort::parse_udp_port_decimal_text(bad_port)
+                    .unwrap_err()
+                    .ramen_error_code(),
+                100
+            );
+        }
+        assert_eq!(
+            RamenIdentityName::parse_identity_name_text("")
+                .unwrap_err()
+                .ramen_error_code(),
+            106
+        );
+        assert_eq!(
+            RamenIdentityName::parse_identity_name_text("bad name!")
+                .unwrap_err()
+                .ramen_error_code(),
+            107
+        );
+        assert_eq!(
+            RamenIdentityName::parse_identity_name_text(&"a".repeat(33))
+                .unwrap_err()
+                .ramen_error_code(),
+            108
+        );
+        let too_long_path = format!("/{}", "a".repeat(RAMEN_ABSOLUTE_PATH_MAX_BYTES));
+        assert_eq!(
+            RamenAbsolutePath::parse_absolute_path_text(&too_long_path)
+                .unwrap_err()
+                .ramen_error_code(),
+            109
+        );
+        assert_eq!(
+            RamenAbsolutePath::parse_absolute_path_text("relative/path")
+                .unwrap_err()
+                .ramen_error_code(),
+            110
+        );
+        for bad_id in ["", "0", "01", "16", "x"] {
+            assert_eq!(
+                RamenCollaboratorId::parse_collaborator_id_decimal_text(bad_id)
+                    .unwrap_err()
+                    .ramen_error_code(),
+                111
+            );
+        }
+    }
+
+    #[test]
+    fn rmn_packet_validation_rejects_length_sender_payload_utf8_padding_and_lookback() {
+        assert_eq!(
+            parse_ramen_packet_header_fail_fast(&[0u8; 10], 100)
+                .unwrap_err()
+                .ramen_error_code(),
+            30
+        );
+
+        let mut zero_sender_pkt = [0u8; RAMEN_PACKET_SIZE];
+        zero_sender_pkt[5] = 100;
+        assert_eq!(
+            parse_ramen_packet_header_fail_fast(&zero_sender_pkt, 100)
+                .unwrap_err()
+                .ramen_error_code(),
+            31
+        );
+
+        let zero_pad = [0u8; RAMEN_PAD_LINE_SIZE];
+        let meta = RamenOutboundFrameMeta {
+            frame_pad_index: RamenPadLineIndex::from_pad_index_u32(1),
+            frame_sender_id: RamenCollaboratorId::parse_collaborator_id_u8(1).unwrap(),
+            frame_timestamp_mod_4096: 100,
+            frame_confirmed_index_low6: 0,
+            frame_reset_action: RamenResetAction::NoPeerPacketYet,
+            frame_confirmed_rolling_byte: 0,
+        };
+        let mut wire = [0u8; RAMEN_PACKET_SIZE];
+        assert_eq!(
+            encode_ramen_otp_packet(
+                &meta,
+                &"a".repeat(RAMEN_PAYLOAD_LEN + 1),
+                &zero_pad,
+                &mut wire
+            )
+            .unwrap_err()
+            .ramen_error_code(),
+            37
+        );
+        assert_eq!(
+            encode_ramen_otp_packet(&meta, "ab\0cd", &zero_pad, &mut wire)
+                .unwrap_err()
+                .ramen_error_code(),
+            38
+        );
+
+        // Non-zero byte after NUL padding with valid Poly1305 tag -> code 36.
+        let mut bad_pad_wire = [0u8; RAMEN_PACKET_SIZE];
+        let packed_st = (1u16 << 12) | 100u16;
+        bad_pad_wire[4..6].copy_from_slice(&packed_st.to_be_bytes());
+        bad_pad_wire[RAMEN_PAYLOAD_OFFSET] = b'A';
+        bad_pad_wire[RAMEN_PAYLOAD_OFFSET + 1] = 0x00;
+        bad_pad_wire[RAMEN_PAYLOAD_OFFSET + 2] = b'B';
+        let tag_pad =
+            compute_poly1305_tag_rfc8439(&[0u8; RAMEN_PAD_MAC_KEY_LEN], &bad_pad_wire[0..102])
+                .unwrap();
+        bad_pad_wire[RAMEN_TAG_OFFSET..RAMEN_PACKET_SIZE].copy_from_slice(&tag_pad);
+        let hdr_pad = parse_ramen_packet_header_fail_fast(&bad_pad_wire, 100).unwrap();
+        assert_eq!(
+            authenticate_and_decode_ramen_packet(&bad_pad_wire, hdr_pad, &zero_pad)
+                .unwrap_err()
+                .ramen_error_code(),
+            36
+        );
+
+        // Invalid UTF-8 bytes with valid Poly1305 tag -> code 35.
+        let mut bad_utf8_wire = [0u8; RAMEN_PACKET_SIZE];
+        bad_utf8_wire[4..6].copy_from_slice(&packed_st.to_be_bytes());
+        bad_utf8_wire[RAMEN_PAYLOAD_OFFSET] = 0xFF;
+        bad_utf8_wire[RAMEN_PAYLOAD_OFFSET + 1] = 0xFE;
+        let tag_utf8 =
+            compute_poly1305_tag_rfc8439(&[0u8; RAMEN_PAD_MAC_KEY_LEN], &bad_utf8_wire[0..102])
+                .unwrap();
+        bad_utf8_wire[RAMEN_TAG_OFFSET..RAMEN_PACKET_SIZE].copy_from_slice(&tag_utf8);
+        let hdr_utf8 = parse_ramen_packet_header_fail_fast(&bad_utf8_wire, 100).unwrap();
+        assert_eq!(
+            authenticate_and_decode_ramen_packet(&bad_utf8_wire, hdr_utf8, &zero_pad)
+                .unwrap_err()
+                .ramen_error_code(),
+            35
+        );
+
+        // Lookback violation (> 8 packets behind highest authenticated) -> code 33.
+        let mut session = RamenPeerSessionState::create_initial_peer_session_state(0);
+        let meta_20 = RamenOutboundFrameMeta {
+            frame_pad_index: RamenPadLineIndex::from_pad_index_u32(20),
+            ..meta
+        };
+        encode_ramen_otp_packet(&meta_20, "hi", &zero_pad, &mut wire).unwrap();
+        let hdr_20 = parse_ramen_packet_header_fail_fast(&wire, 100).unwrap();
+        let dec_20 = authenticate_and_decode_ramen_packet(&wire, hdr_20, &zero_pad).unwrap();
+        session
+            .evaluate_authenticated_inbound_packet(dec_20, 1_000)
+            .unwrap();
+        assert_eq!(
+            session
+                .check_inbound_index_within_lookback(RamenPadLineIndex::from_pad_index_u32(11))
+                .unwrap_err()
+                .ramen_error_code(),
+            33
+        );
+    }
+
+    #[test]
+    fn rmn_pad_manager_rejects_exhausted_wrong_len_and_symlink_with_exact_codes() {
+        let tmp = TempDirGuardForTests::create_temp_dir("pad_errors");
+        let empty_root =
+            RamenAbsolutePath::parse_absolute_path_text(tmp.dir_path.to_str().unwrap()).unwrap();
+        let mut pad_buf = [0u8; RAMEN_PAD_LINE_SIZE];
+        assert_eq!(
+            consume_next_tx_pad_line_destructive(&empty_root, &mut pad_buf)
+                .unwrap_err()
+                .ramen_error_code(),
+            163
+        );
+
+        let page_dir = tmp.dir_path.join("padnest_0_000/pad_000/page_000");
+        fs::create_dir_all(&page_dir).unwrap();
+        let line0 = page_dir.join("line_000");
+        fs::write(&line0, b"too_short").unwrap();
+        assert_eq!(
+            read_rx_pad_line_nondestructive(
+                &empty_root,
+                RamenPadLineIndex::from_pad_index_bytes([0, 0, 0, 0]),
+                &mut pad_buf,
+            )
+            .unwrap_err()
+            .ramen_error_code(),
+            166
+        );
+
+        #[cfg(unix)]
+        {
+            fs::remove_file(&line0).unwrap();
+            let outside = tmp.dir_path.join("outside_pad_target");
+            fs::write(&outside, [0x42u8; RAMEN_PAD_LINE_SIZE]).unwrap();
+            std::os::unix::fs::symlink(&outside, &line0).unwrap();
+            assert_eq!(
+                consume_next_tx_pad_line_destructive(&empty_root, &mut pad_buf)
+                    .unwrap_err()
+                    .ramen_error_code(),
+                170
+            );
+            assert_eq!(fs::read(&outside).unwrap(), [0x42u8; RAMEN_PAD_LINE_SIZE]);
+        }
+    }
+
+    #[test]
+    fn rmn_toml_scanner_rejects_missing_unterminated_newline_and_trailing_text() {
+        let tmp = TempDirGuardForTests::create_temp_dir("toml_scan_errs");
+        let file = tmp.dir_path.join("test.toml");
+        let abs = RamenAbsolutePath::parse_absolute_path_text(file.to_str().unwrap()).unwrap();
+
+        fs::write(&file, "self_name = \"alice\"\n").unwrap();
+        assert_eq!(
+            scan_unique_toml_field_no_heap::<32>(&abs, "missing_key")
+                .err()
+                .unwrap()
+                .ramen_error_code(),
+            134
+        );
+
+        fs::write(&file, "self_name = \"alice").unwrap();
+        assert_eq!(
+            scan_unique_toml_field_no_heap::<32>(&abs, "self_name")
+                .err()
+                .unwrap()
+                .ramen_error_code(),
+            136
+        );
+
+        fs::write(&file, "self_name = \"ali\nce\"\n").unwrap();
+        assert_eq!(
+            scan_unique_toml_field_no_heap::<32>(&abs, "self_name")
+                .err()
+                .unwrap()
+                .ramen_error_code(),
+            139
+        );
+
+        fs::write(&file, "self_name = \"alice\" extra\n").unwrap();
+        assert_eq!(
+            scan_unique_toml_field_no_heap::<32>(&abs, "self_name")
+                .err()
+                .unwrap()
+                .ramen_error_code(),
+            140
+        );
     }
 }

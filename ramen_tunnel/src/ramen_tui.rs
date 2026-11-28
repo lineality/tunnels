@@ -23,21 +23,22 @@ use crate::ramen_tunnel::{
     RAMEN_PROFILES_DIR_NAME, RAMEN_REMOTE_COLLAB_DIR_NAME, RAMEN_SHARE_DIR_NAME,
     RAMEN_SOCKET_RECV_BUFFER_BYTES, RAMEN_SOCKET_SEND_BACKOFF_MILLIS,
     RAMEN_SOCKET_SEND_MAX_ATTEMPTS, RamenAbsolutePath, RamenAppConfig, RamenCollaboratorId,
-    RamenDeliveryBatch, RamenEndpoint, RamenError, RamenIdentityName, RamenIpAddress,
-    RamenIpProtocolFamily, RamenOutboundFrameMeta, RamenPadLineIndex, RamenPeerConfigRecord,
-    RamenPeerRoster, RamenPeerSessionState, RamenProfileWalkAction, RamenResetAction,
-    RamenResetControlDirective, RamenSessionDeliveryEvent, RamenTrafficLightState, RamenUdpPort,
-    append_ramen_error_log_entry, authenticate_and_decode_ramen_packet,
-    build_canonical_receive_pad_path, build_canonical_send_pad_path,
-    build_canonical_share_pad_path, build_default_error_log_path, build_profile_config_toml_path,
-    burn_authenticated_rx_pad_line_and_prune, consume_next_tx_pad_line_destructive,
-    encode_ramen_otp_packet, find_first_available_ramen_pad_index,
-    generate_ramen_otp_padset_with_share_copy, load_ramen_app_config_from_toml,
-    parse_ramen_packet_header_fail_fast, read_current_timestamp_mod_4096_secs,
-    read_rx_pad_line_nondestructive, resolve_current_working_directory,
-    resolve_executable_parent_directory, securely_wipe_and_remove_profile_share_directory,
-    select_nth_profile_directory_from_walk, split_next_utf8_packet_chunk,
-    walk_profile_directories_streaming, write_ramen_app_config_to_toml,
+    RamenDeliveryBatch, RamenDisplayName, RamenEndpoint, RamenError, RamenIdentityName,
+    RamenIpAddress, RamenIpProtocolFamily, RamenOutboundFrameMeta, RamenPadLineIndex,
+    RamenPeerConfigRecord, RamenPeerRoster, RamenPeerSessionState, RamenProfileWalkAction,
+    RamenResetAction, RamenResetControlDirective, RamenSessionDeliveryEvent,
+    RamenTrafficLightState, RamenTuiColorPalette, RamenUdpPort, append_ramen_error_log_entry,
+    authenticate_and_decode_ramen_packet, build_canonical_receive_pad_path,
+    build_canonical_send_pad_path, build_canonical_share_pad_path, build_default_error_log_path,
+    build_profile_config_toml_path, burn_authenticated_rx_pad_line_and_prune,
+    consume_next_tx_pad_line_destructive, encode_ramen_otp_packet,
+    find_first_available_ramen_pad_index, generate_ramen_otp_padset_with_share_copy,
+    load_ramen_app_config_from_toml, parse_ramen_packet_header_fail_fast,
+    read_current_timestamp_mod_4096_secs, read_rx_pad_line_nondestructive,
+    resolve_current_working_directory, resolve_executable_parent_directory,
+    securely_wipe_and_remove_profile_share_directory, select_nth_profile_directory_from_walk,
+    split_next_utf8_packet_chunk, walk_profile_directories_streaming,
+    write_ramen_app_config_to_toml,
 };
 
 use crossterm::{
@@ -105,6 +106,10 @@ const RAMEN_MAX_CHUNKS_PER_MESSAGE: usize = 16;
 /// (2 cells accommodates full-width Japanese Kana/Kanji cleanly).
 const RAMEN_VERTICAL_CHAR_CELL_WIDTH: usize = 2;
 
+/// Static 24-newline spacer used to push previous top-level `--setup` questions
+/// off a standard 24-row terminal without heap allocation or terminal escape codes.
+const RAMEN_SETUP_CLEAR_BLANK_LINES: &str = "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n";
+
 /// Returns `true` for double-width East Asian / CJK / Kana / Fullwidth codepoints.
 fn is_double_width_cjk_char(ch: char) -> bool {
     let cp: u32 = u32::from(ch);
@@ -147,7 +152,7 @@ fn print_ramen_help_menu() -> Result<(), RamenError> {
 Ramen OTP-UDP Vertical Text Tunnel (MVP-1)
 
 USAGE:
-  ramen_tunnel [OPTIONS]
+  ramen [OPTIONS]
 
 OPTIONS:
   -h, --help                       Show this help message and exit
@@ -175,10 +180,10 @@ TUI CONTROLS:
   Type text + Enter          Broadcast UTF-8 (Japanese / ASCII) to all peers
   Backspace                  Delete character in input bar
   Esc                        Open/close Noodle-Shop Command Menu:
-                               [1..8] Request or confirm traffic-light reset
-                               [Q]    Quit cleanly
-                               [Enter]/[Esc] Return to tunnel
-
+  [1..8] Request or confirm traffic-light reset
+                                 [R]    Redraw / Resize terminal
+                                 [Q]    Quit cleanly
+                                 [Enter]/[Esc] Return to tunnel
 TRAFFIC LIGHTS (Row 0 above each collaborator lane):
   · (dim)     Untested — no confirmation exchanged yet
   ■ (green)   Healthy  — rolling chain confirmed, no missed packets
@@ -505,34 +510,61 @@ fn clean_profile_share_directory_or_prompt_on_error(
 /// send pads (`<self>_to_<peer>_pad`), handoff copies inside
 /// `share/<peer>/remote_collab/<self>/<self>_to_<peer>_pad`, and collaborator
 /// drop folders under `remote_collab/<peer>/`.
+///
+/// Prints 24 blank lines (zero heap) before each new top-level question group
+/// while keeping sub-questions immediately beneath their parent context.
 fn run_ramen_interactive_setup_wizard() -> Result<(), RamenError> {
     let mut out = io::stdout();
     let exe_parent = resolve_executable_parent_directory()?;
     let exe_parent_str: &str = exe_parent.read_absolute_path_str()?;
-    let cwd_opt = resolve_current_working_directory().ok();
+    let cwd_opt: Option<RamenAbsolutePath> = match resolve_current_working_directory() {
+        Ok(path) => Some(path),
+        Err(_cwd_err) => {
+            #[cfg(debug_assertions)]
+            eprintln!(
+                "RMN-{}: resolve_current_working_directory failed in setup",
+                _cwd_err.ramen_error_code()
+            );
+            None
+        }
+    };
     let cwd_display: &str = match cwd_opt.as_ref() {
-        Some(p) => p.read_absolute_path_str().unwrap_or("(unavailable)"),
+        Some(p) => match p.read_absolute_path_str() {
+            Ok(s) => s,
+            Err(_path_err) => {
+                #[cfg(debug_assertions)]
+                eprintln!(
+                    "RMN-{}: read_absolute_path_str failed for cwd in setup",
+                    _path_err.ramen_error_code()
+                );
+                "(unavailable)"
+            }
+        },
         None => "(unavailable)",
     };
 
-    if writeln!(
-        out,
-        "\n=== Setup: Ramen Text Tunnel (OTP-UDP) ===\n\
-         \n\
-         Where should this local-user profile be stored?\n\
-           [1] Executable parent directory (default; auto-discovered on boot): {exe}\n\
-           [2] Current working directory (survives `cargo clean`):             {cwd}\n\
-           [3] Custom absolute path\n\
-         \n\
-         Note: Only option [1] is searched automatically on boot without `--user-profile`.\n\
-         If you choose [2] or [3], launch with `--user-profile <ABS_PATH>` (or move the\n\
-         profile directory into {exe}/{profiles}/{local_users}/ later).\n",
-        exe = exe_parent_str,
-        cwd = cwd_display,
-        profiles = RAMEN_PROFILES_DIR_NAME,
-        local_users = RAMEN_LOCAL_USERS_DIR_NAME
-    )
-    .is_err()
+    // --- Section 1: Profile storage location ---
+    if out
+        .write_all(RAMEN_SETUP_CLEAR_BLANK_LINES.as_bytes())
+        .is_err()
+        || writeln!(
+            out,
+            "=== Setup: Ramen Text Tunnel (OTP-UDP) ===\n\
+             \n\
+             Where should this local-user profile be stored?\n\
+               [1] Executable parent directory (default; auto-discovered on boot): {exe}\n\
+               [2] Current working directory (survives `cargo clean`):             {cwd}\n\
+               [3] Custom absolute path\n\
+             \n\
+             Note: Only option [1] is searched automatically on boot without `--user-profile`.\n\
+             If you choose [2] or [3], launch with `--user-profile <ABS_PATH>` (or move the\n\
+             profile directory into {exe}/{profiles}/{local_users}/ later).\n",
+            exe = exe_parent_str,
+            cwd = cwd_display,
+            profiles = RAMEN_PROFILES_DIR_NAME,
+            local_users = RAMEN_LOCAL_USERS_DIR_NAME
+        )
+        .is_err()
     {
         return Err(RamenError::SetupStdoutWriteFailed);
     }
@@ -545,6 +577,7 @@ fn run_ramen_interactive_setup_wizard() -> Result<(), RamenError> {
             None => return Err(RamenError::ConfigExePathFailed),
         },
         "3" => {
+            // Sub-question: stays directly below option [3] without clearing.
             let custom = prompt_setup_line("Custom absolute base directory", exe_parent_str)?;
             let validated = validate_setup_path_or_explain_constant("profile_base_dir", &custom)?;
             (String::from(validated.read_absolute_path_str()?), false)
@@ -557,8 +590,28 @@ fn run_ramen_interactive_setup_wizard() -> Result<(), RamenError> {
         base_dir_str.trim_end_matches('/')
     };
 
+    // --- Section 2: Local profile identity name ---
+    if out
+        .write_all(RAMEN_SETUP_CLEAR_BLANK_LINES.as_bytes())
+        .is_err()
+        || writeln!(
+            out,
+            "=== Your Profile Identity ===\n\
+             Used for your profile directory and pad folder names (<you>_to_<peer>_pad).\n"
+        )
+        .is_err()
+    {
+        return Err(RamenError::SetupStdoutWriteFailed);
+    }
+
     let self_name_str = prompt_setup_line("Your short ASCII identity name [A-Za-z0-9_-]", "alice")?;
     let self_name = RamenIdentityName::parse_identity_name_text(&self_name_str)?;
+
+    let self_display_str = prompt_setup_line(
+        "Your TUI display name (UTF-8 / Kanji allowed; Enter to use ASCII name)",
+        &self_name_str,
+    )?;
+    let self_display_name = RamenDisplayName::parse_display_name_text(&self_display_str)?;
 
     let profile_dir_candidate = format!(
         "{}/{}/{}/{}",
@@ -584,12 +637,40 @@ fn run_ramen_interactive_setup_wizard() -> Result<(), RamenError> {
         return Err(RamenError::ProfileAlreadyExists);
     }
 
-    let self_id_str = prompt_setup_line("Your collaborator ID (1..=15)", "1")?;
+    // --- Section 3: Synchronized collaborator ID ---
+    if out
+        .write_all(RAMEN_SETUP_CLEAR_BLANK_LINES.as_bytes())
+        .is_err()
+        || writeln!(
+            out,
+            "=== Synchronized Collaborator ID (1..=15) ===\n\
+             Each person in your group must pick a DIFFERENT number from 1 to 15\n\
+             and share it with their collaborators alongside their IP and UDP port.\n\
+             - Your ID here (self_id) is sent inside packet headers so peers know which pad to use.\n\
+             - Your collaborators must enter THIS EXACT NUMBER as your ID in their setup\n\
+               (otherwise incoming packets will be dropped as unknown sender, RMN-31).\n"
+        )
+        .is_err()
+    {
+        return Err(RamenError::SetupStdoutWriteFailed);
+    }
+
+    let self_id_str = prompt_setup_line("Your unique collaborator ID (1..=15)", "1")?;
     let self_id = RamenCollaboratorId::parse_collaborator_id_decimal_text(&self_id_str)?;
+
+    // --- Section 4: Network settings (IP family + local bind IP + local UDP port) ---
+    if out
+        .write_all(RAMEN_SETUP_CLEAR_BLANK_LINES.as_bytes())
+        .is_err()
+        || writeln!(out, "=== Local Network Settings ===\n").is_err()
+    {
+        return Err(RamenError::SetupStdoutWriteFailed);
+    }
 
     let ip_type_str = prompt_setup_line("IP version for this profile (ipv6 / ipv4)", "ipv6")?;
     let ip_family = RamenIpProtocolFamily::parse_ip_type_text(&ip_type_str)?;
 
+    // Sub-questions: stay beneath IP version selection and network note.
     match ip_family {
         RamenIpProtocolFamily::Ipv6 => {
             if writeln!(
@@ -633,6 +714,15 @@ fn run_ramen_interactive_setup_wizard() -> Result<(), RamenError> {
     let self_port = RamenUdpPort::parse_udp_port_decimal_text(&self_port_str)?;
     let self_endpoint = RamenEndpoint::assemble_validated_endpoint(self_ip, self_port)?;
 
+    // --- Section 5: Number of remote collaborators ---
+    if out
+        .write_all(RAMEN_SETUP_CLEAR_BLANK_LINES.as_bytes())
+        .is_err()
+        || writeln!(out, "=== Remote Collaborators ===\n").is_err()
+    {
+        return Err(RamenError::SetupStdoutWriteFailed);
+    }
+
     let peer_count_str = prompt_setup_line("Number of remote collaborators (1..=8)", "1")?;
     let peer_count: usize = match peer_count_str.parse::<usize>() {
         Ok(n) if (1..=RAMEN_MAX_PEERS).contains(&n) => n,
@@ -643,16 +733,37 @@ fn run_ramen_interactive_setup_wizard() -> Result<(), RamenError> {
     let mut share_handoff_notes: Vec<(String, String, String)> = Vec::with_capacity(peer_count);
 
     for peer_idx in 1..=peer_count {
-        if writeln!(out, "\n--- Remote Collaborator #{} ---", peer_idx).is_err() {
+        // Clear before each collaborator block; keep all fields for this collaborator together.
+        if out
+            .write_all(RAMEN_SETUP_CLEAR_BLANK_LINES.as_bytes())
+            .is_err()
+            || writeln!(
+                out,
+                "=== Remote Collaborator #{} of {} ===\n\
+                 Enter the name, synchronized collaborator ID (must match their self_id),\n\
+                 IP address, and UDP port for this collaborator.\n",
+                peer_idx, peer_count
+            )
+            .is_err()
+        {
             return Err(RamenError::SetupStdoutWriteFailed);
         }
         let default_peer_name = format!("peer{}", peer_idx);
-        let peer_name_str = prompt_setup_line("Collaborator name", &default_peer_name)?;
+        let peer_name_str = prompt_setup_line("Collaborator ASCII name", &default_peer_name)?;
         let peer_name = RamenIdentityName::parse_identity_name_text(&peer_name_str)?;
+
+        let peer_display_str = prompt_setup_line(
+            "Collaborator TUI display name (UTF-8 / Kanji allowed; Enter to use ASCII name)",
+            &peer_name_str,
+        )?;
+        let peer_display_name = RamenDisplayName::parse_display_name_text(&peer_display_str)?;
 
         let suggested_id: usize = peer_idx.saturating_add(1);
         let default_id_str = format!("{}", suggested_id);
-        let peer_id_str = prompt_setup_line("Collaborator ID (1..=15, unique)", &default_id_str)?;
+        let peer_id_str = prompt_setup_line(
+            "Collaborator synchronized ID (1..=15; must match their self_id)",
+            &default_id_str,
+        )?;
         let peer_id = RamenCollaboratorId::parse_collaborator_id_decimal_text(&peer_id_str)?;
 
         let peer_ip_prompt = match ip_family {
@@ -750,6 +861,7 @@ fn run_ramen_interactive_setup_wizard() -> Result<(), RamenError> {
 
         let peer_record = RamenPeerConfigRecord::assemble_validated_peer_record(
             peer_name,
+            peer_display_name,
             peer_id,
             peer_endpoint,
             send_pad_path,
@@ -758,26 +870,45 @@ fn run_ramen_interactive_setup_wizard() -> Result<(), RamenError> {
         roster.append_ramen_peer_record(peer_record)?;
     }
 
-    let app_config =
-        RamenAppConfig::assemble_validated_app_config(self_name, self_id, self_endpoint, roster)?;
+    let app_config = RamenAppConfig::assemble_validated_app_config(
+        self_name,
+        self_display_name,
+        self_id,
+        self_endpoint,
+        RamenTuiColorPalette::default_ramen_tui_palette(),
+        roster,
+    )?;
     write_ramen_app_config_to_toml(&target_cfg_path, &app_config)?;
 
-    if writeln!(
-        out,
-        "\n=== Saved {} ===\n\n\
-         IMPORTANT FOREWARNING (OTP BURN POLICY):\n\
-           Share the pad copies inside {}/{}/ with your collaborators BEFORE booting Ramen Tunnel.\n\
-           On startup, Ramen Tunnel automatically zero-overwrites \n\
-           and deletes {}/{}/ \n\
-           before starting any OTP network process.\n\n\
-         HANDOFF INSTRUCTIONS:",
-        target_cfg_path.read_absolute_path_str()?,
-        profile_dir.read_absolute_path_str()?,
-        RAMEN_SHARE_DIR_NAME,
-        profile_dir.read_absolute_path_str()?,
-        RAMEN_SHARE_DIR_NAME
-    )
-    .is_err()
+    // --- Section 6: Final summary & handoff instructions ---
+    if out
+        .write_all(RAMEN_SETUP_CLEAR_BLANK_LINES.as_bytes())
+        .is_err()
+        || writeln!(
+            out,
+            "=== Saved {} ===\n\n\
+            YOUR VALUES TO SHARE WITH COLLABORATORS:\n\
+                           - Collaborator ASCII name: {}\n\
+                           - Collaborator ID:         {}  (peers must enter this exact ID for you)\n\
+                           - UDP port:                {}\n\
+                           - Your reachable IP address\n\n\
+                         TIP: TUI colors (tui_info_rgb, tui_text_rgb, tui_input_rgb) and UTF-8 display\n\
+                         names can be customized anytime by editing ramen.toml.\n\n\
+             IMPORTANT FOREWARNING (OTP BURN POLICY):\n\
+               Share the pad copies inside {}/{}/ with your collaborators BEFORE booting Ramen.\n\
+               On startup, Ramen automatically zero-overwrites and deletes {}/{}/\n\
+               before starting any OTP network process.\n\n\
+             HANDOFF INSTRUCTIONS:",
+            target_cfg_path.read_absolute_path_str()?,
+            self_name_str,
+            self_id_str,
+            self_port_str,
+            profile_dir.read_absolute_path_str()?,
+            RAMEN_SHARE_DIR_NAME,
+            profile_dir.read_absolute_path_str()?,
+            RAMEN_SHARE_DIR_NAME
+        )
+        .is_err()
     {
         return Err(RamenError::SetupStdoutWriteFailed);
     }
@@ -808,17 +939,12 @@ fn run_ramen_interactive_setup_wizard() -> Result<(), RamenError> {
     }
 
     if is_exe_parent_default {
-        if writeln!(
-            out,
-            "\nAfter sharing your pads, launch with:\n  ramen_tunnel"
-        )
-        .is_err()
-        {
+        if writeln!(out, "\nAfter sharing your pads, launch with:\n  ramen").is_err() {
             return Err(RamenError::SetupStdoutWriteFailed);
         }
     } else if writeln!(
         out,
-        "\nAfter sharing your pads, launch with:\n  ramen_tunnel --user-profile {}",
+        "\nAfter sharing your pads, launch with:\n  ramen --user-profile {}",
         profile_dir.read_absolute_path_str()?
     )
     .is_err()
@@ -967,18 +1093,35 @@ impl RamenVerticalLane {
         lane
     }
 
-    /// Resizes the lane grid cleanly if terminal dimensions change.
+    /// Resizes the lane grid cleanly if terminal dimensions change while
+    /// preserving already-displayed characters that fit in the new viewport.
     fn ensure_lane_grid_dimensions(&mut self, col_count: usize, row_count: usize) {
         let safe_cols: usize = col_count.max(1);
         let safe_rows: usize = row_count.max(1);
         if self.grid_col_count == safe_cols && self.grid_row_count == safe_rows {
             return;
         }
-        self.grid_columns = vec![vec![None; safe_rows]; safe_cols];
+        let mut new_grid: Vec<Vec<Option<RamenLaneCell>>> = vec![vec![None; safe_rows]; safe_cols];
+        let copy_cols: usize = self.grid_col_count.min(safe_cols);
+        let copy_rows: usize = self.grid_row_count.min(safe_rows);
+        for col_idx in 0..copy_cols {
+            if let (Some(old_col), Some(new_col)) =
+                (self.grid_columns.get(col_idx), new_grid.get_mut(col_idx))
+            {
+                for row_idx in 0..copy_rows {
+                    if let (Some(old_cell), Some(new_cell)) =
+                        (old_col.get(row_idx), new_col.get_mut(row_idx))
+                    {
+                        *new_cell = *old_cell;
+                    }
+                }
+            }
+        }
+        self.grid_columns = new_grid;
         self.grid_col_count = safe_cols;
         self.grid_row_count = safe_rows;
-        self.cursor_col_from_right = 0;
-        self.cursor_row = 0;
+        self.cursor_col_from_right = self.cursor_col_from_right.min(safe_cols.saturating_sub(1));
+        self.cursor_row = self.cursor_row.min(safe_rows.saturating_sub(1));
     }
 
     /// Appends UTF-8 text (plus a full-width space break) into the 250ms reveal queue.
@@ -1060,10 +1203,19 @@ impl RamenVerticalLane {
         }
     }
 
-    /// Computes color stage for a cell based on its age and wrap state.
-    fn compute_cell_style(cell: &RamenLaneCell, now_millis: u64) -> Style {
+    /// Computes color stage for a cell based on its age, wrap state, and the
+    /// configured settled lane-text RGB color from `ramen.toml`.
+    fn compute_cell_style(
+        cell: &RamenLaneCell,
+        now_millis: u64,
+        settled_rgb: (u8, u8, u8),
+    ) -> Style {
+        let (sr, sg, sb) = settled_rgb;
         if cell.is_wrapped_old {
-            return Style::default().fg(Color::Rgb(75, 85, 75));
+            let old_r: u8 = sr.checked_div(2).unwrap_or(0);
+            let old_g: u8 = sg.checked_div(2).unwrap_or(0);
+            let old_b: u8 = sb.checked_div(2).unwrap_or(0);
+            return Style::default().fg(Color::Rgb(old_r, old_g, old_b));
         }
         if cell.is_newest_head {
             return Style::default()
@@ -1072,11 +1224,19 @@ impl RamenVerticalLane {
         }
         let age: u64 = now_millis.saturating_sub(cell.placed_at_millis);
         if age < 750 {
-            Style::default().fg(Color::Rgb(120, 255, 120))
+            Style::default().fg(Color::Rgb(
+                sr.saturating_add(70),
+                sg.saturating_add(40),
+                sb.saturating_add(70),
+            ))
         } else if age < 1_750 {
-            Style::default().fg(Color::Rgb(40, 205, 60))
+            Style::default().fg(Color::Rgb(
+                sr.saturating_add(30),
+                sg.saturating_add(20),
+                sb.saturating_add(30),
+            ))
         } else {
-            Style::default().fg(Color::Rgb(22, 138, 38))
+            Style::default().fg(Color::Rgb(sr, sg, sb))
         }
     }
 }
@@ -1288,6 +1448,7 @@ fn send_ramen_datagram_with_retry(
 struct RamenTuiRuntime {
     app_config: RamenAppConfig,
     local_ip_family: RamenIpProtocolFamily,
+    tui_color_palette: RamenTuiColorPalette,
     tx_socket: UdpSocket,
     rx_receiver: Receiver<RamenRxThreadEvent>,
     peer_active_endpoints: Vec<SocketAddr>,
@@ -1515,14 +1676,21 @@ impl RamenTuiRuntime {
     fn poll_all_peer_escrows(&mut self, now_millis: u64) {
         let peer_count: usize = self.peer_sessions.len();
         for peer_slot in 0..peer_count {
-            let batch_opt = match self.peer_sessions.get_mut(peer_slot) {
-                Some(session) => session.poll_expired_escrow_packets(now_millis).ok(),
+            let poll_result = match self.peer_sessions.get_mut(peer_slot) {
+                Some(session) => Some(session.poll_expired_escrow_packets(now_millis)),
                 None => None,
             };
-            if let Some(batch) = batch_opt
-                && batch.read_delivery_batch_len() > 0
-            {
-                self.apply_delivery_batch_to_tui(peer_slot, batch);
+            match poll_result {
+                Some(Ok(batch)) => {
+                    if batch.read_delivery_batch_len() > 0 {
+                        self.apply_delivery_batch_to_tui(peer_slot, batch);
+                    }
+                }
+                Some(Err(escrow_err)) => {
+                    self.record_runtime_error(escrow_err, "rx_escrow_poll");
+                    self.info_bar_message = format_terse_ramen_error_badge(escrow_err);
+                }
+                None => {}
             }
         }
     }
@@ -1541,10 +1709,16 @@ impl RamenTuiRuntime {
             if let Some(event) = batch.read_delivery_event_at(idx) {
                 match event {
                     RamenSessionDeliveryEvent::ChatMessage(pkt) => {
-                        if let Ok(text) = pkt.read_decoded_message_str()
-                            && let Some(lane) = self.lanes.get_mut(peer_slot)
-                        {
-                            lane.enqueue_message_text(text);
+                        match pkt.read_decoded_message_str() {
+                            Ok(text) => {
+                                if let Some(lane) = self.lanes.get_mut(peer_slot) {
+                                    lane.enqueue_message_text(text);
+                                }
+                            }
+                            Err(utf8_err) => {
+                                self.record_runtime_error(utf8_err, "rx_decode_str");
+                                self.info_bar_message = format_terse_ramen_error_badge(utf8_err);
+                            }
                         }
                     }
                     RamenSessionDeliveryEvent::PeerRequestedReset => {
@@ -1562,7 +1736,7 @@ impl RamenTuiRuntime {
                             lane.enqueue_message_text("──RESET OK──");
                         }
                         self.info_bar_message =
-                            format!("{} chain reset confirmed (Green).", peer_name_copy);
+                            format!("{} Packet-chain reset confirmed: OK!", peer_name_copy);
                     }
                     RamenSessionDeliveryEvent::ResetCompletedSendConfirm => {
                         if let Some(lane) = self.lanes.get_mut(peer_slot) {
@@ -1583,6 +1757,7 @@ impl RamenTuiRuntime {
                 Some(RamenResetAction::ConfirmTrafficLightReset),
             )
         {
+            self.record_runtime_error(err, "tx_reset_confirm");
             self.info_bar_message = format_terse_ramen_error_badge(err);
         }
     }
@@ -1608,12 +1783,14 @@ impl RamenTuiRuntime {
                 if let Some(lane) = self.lanes.get_mut(peer_slot) {
                     lane.enqueue_message_text("──RESET OK──");
                 }
-                self.info_bar_message = format!("Reset confirmed for {} (Green).", peer_name);
+                self.info_bar_message =
+                    format!("Packet-Chain Reset confirmed for {} (OK!)", peer_name);
                 RamenResetAction::ConfirmTrafficLightReset
             }
         };
 
         if let Err(err) = self.send_one_packet_to_peer_slot(peer_slot, "", Some(action)) {
+            self.record_runtime_error(err, "tx_reset_menu");
             self.info_bar_message = format_terse_ramen_error_badge(err);
         }
     }
@@ -1645,6 +1822,40 @@ impl RamenTuiRuntime {
             .unwrap_or(lanes_area.width)
             .max(4);
 
+        let settled_lane_rgb: (u8, u8, u8) = match self
+            .tui_color_palette
+            .read_lane_text_settled_rgb()
+            .and_then(|c| c.read_rgb_channels())
+        {
+            Ok(rgb) => rgb,
+            Err(err) => {
+                self.record_runtime_error(err, "render_lane_rgb");
+                (80, 215, 95)
+            }
+        };
+        let (info_r, info_g, info_b): (u8, u8, u8) = match self
+            .tui_color_palette
+            .read_info_bar_fg_rgb()
+            .and_then(|c| c.read_rgb_channels())
+        {
+            Ok(rgb) => rgb,
+            Err(err) => {
+                self.record_runtime_error(err, "render_info_rgb");
+                (28, 130, 42)
+            }
+        };
+        let (input_r, input_g, input_b): (u8, u8, u8) = match self
+            .tui_color_palette
+            .read_input_bar_fg_rgb()
+            .and_then(|c| c.read_rgb_channels())
+        {
+            Ok(rgb) => rgb,
+            Err(err) => {
+                self.record_runtime_error(err, "render_input_rgb");
+                (195, 130, 60)
+            }
+        };
+
         let buf = frame.buffer_mut();
 
         for lane_idx in 0..self.lanes.len() {
@@ -1672,47 +1883,42 @@ impl RamenTuiRuntime {
                 .get(lane_idx)
                 .and_then(|lane| lane.peer_slot_index);
 
-            let (light_text, light_style): (String, Style) = match peer_slot_opt {
+            let (light_text, light_style): (&'static str, Style) = match peer_slot_opt {
                 Some(peer_slot) => {
                     let st = self
                         .peer_sessions
                         .get(peer_slot)
                         .map(|s| s.read_peer_traffic_light_state())
                         .unwrap_or(RamenTrafficLightState::Untested);
-                    let num_1based: usize = peer_slot.saturating_add(1); // TODO: This is out of scope bloat, remote it.
                     match st {
-                        RamenTrafficLightState::Untested => (
-                            format!("[{}] ·", num_1based),
-                            Style::default().fg(Color::DarkGray),
-                        ),
+                        RamenTrafficLightState::Untested => {
+                            ("·", Style::default().fg(Color::DarkGray))
+                        }
                         RamenTrafficLightState::Healthy => (
-                            format!("[{}] ■", num_1based),
+                            "■",
                             Style::default()
                                 .fg(Color::Green)
                                 .add_modifier(Modifier::BOLD),
                         ),
                         RamenTrafficLightState::Broken => (
-                            format!("[{}] ✕", num_1based),
+                            "✕",
                             Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
                         ),
                         RamenTrafficLightState::ResetRequestedBySelf
                         | RamenTrafficLightState::ResetRequestedByPeer => (
-                            format!("[{}] ▲", num_1based),
+                            "▲",
                             Style::default()
                                 .fg(Color::Yellow)
                                 .add_modifier(Modifier::BOLD),
                         ),
                     }
                 }
-                None => (
-                    String::from("[天丼]"),
-                    Style::default().fg(Color::Rgb(80, 170, 90)),
-                ),
+                None => ("[天丼]", Style::default().fg(Color::Rgb(80, 170, 90))),
             };
             buf.set_stringn(
                 lane_x,
                 lights_area.y,
-                &light_text,
+                light_text,
                 usize::from(this_w),
                 light_style,
             );
@@ -1742,7 +1948,11 @@ impl RamenTuiRuntime {
                                 if cell_y >= lanes_area.y.saturating_add(lanes_area.height) {
                                     break;
                                 }
-                                let style = RamenVerticalLane::compute_cell_style(cell, now_millis);
+                                let style = RamenVerticalLane::compute_cell_style(
+                                    cell,
+                                    now_millis,
+                                    settled_lane_rgb,
+                                );
                                 let mut ch_buf: [u8; 4] = [0u8; 4];
                                 let ch_str: &str = cell.cell_char.encode_utf8(&mut ch_buf);
                                 if is_double_width_cjk_char(cell.cell_char) {
@@ -1785,17 +1995,17 @@ impl RamenTuiRuntime {
             }
         }
 
-        let info_line = format!("[UTF-8] [Esc:Menu] {}", self.info_bar_message);
+        let info_line = format!("(Esc->Menu) {}", self.info_bar_message);
         let info_widget = Paragraph::new(info_line).style(
             Style::default()
-                .fg(Color::Black)
-                .bg(Color::Rgb(45, 130, 55)),
+                .fg(Color::Rgb(info_r, info_g, info_b))
+                .bg(Color::Black),
         );
         frame.render_widget(info_widget, info_area);
 
         let input_line = format!("麺> {}_", self.input_buffer);
-        let input_widget =
-            Paragraph::new(input_line).style(Style::default().fg(Color::Rgb(210, 255, 190)));
+        let input_widget = Paragraph::new(input_line)
+            .style(Style::default().fg(Color::Rgb(input_r, input_g, input_b)));
         frame.render_widget(input_widget, input_area);
 
         if self.command_menu_open {
@@ -1807,7 +2017,7 @@ impl RamenTuiRuntime {
     fn render_noodle_shop_command_menu(&self, frame: &mut Frame, full_area: Rect) {
         let menu_w: u16 = full_area.width.min(54);
         let peer_count_u16: u16 = u16::try_from(self.peer_sessions.len()).unwrap_or(1);
-        let menu_h: u16 = full_area.height.min(peer_count_u16.saturating_add(9));
+        let menu_h: u16 = full_area.height.min(peer_count_u16.saturating_add(10));
         let menu_x: u16 = full_area.x.saturating_add(
             full_area
                 .width
@@ -1831,6 +2041,7 @@ impl RamenTuiRuntime {
             )),
             Line::from(""),
             Line::from("  [Enter] / [Esc]  Return to Ramen Tunnel"),
+            Line::from("  [R]              Redraw / Resize terminal"),
             Line::from("  [Q]              Quit cleanly"),
             Line::from(""),
             Line::from("  Traffic-Light Reset (press peer #):"),
@@ -1897,8 +2108,19 @@ pub fn run_ramen_tunnel_application() -> Result<(), RamenError> {
 
     clean_profile_share_directory_or_prompt_on_error(&active_profile_dir)?;
 
-    let error_log_path: Option<RamenAbsolutePath> = build_default_error_log_path().ok();
+    let error_log_path: Option<RamenAbsolutePath> = match build_default_error_log_path() {
+        Ok(path) => Some(path),
+        Err(_log_path_err) => {
+            #[cfg(debug_assertions)]
+            eprintln!(
+                "RMN-{}: build_default_error_log_path failed; continuing without file error log",
+                _log_path_err.ramen_error_code()
+            );
+            None
+        }
+    };
     let local_ip_family: RamenIpProtocolFamily = app_config.read_local_ip_protocol_family()?;
+    let tui_color_palette: RamenTuiColorPalette = app_config.read_tui_color_palette()?;
     let self_addr: SocketAddr = app_config
         .borrow_local_self_endpoint()
         .read_endpoint_socket_addr()?;
@@ -1970,7 +2192,11 @@ pub fn run_ramen_tunnel_application() -> Result<(), RamenError> {
         peer_sessions.push(RamenPeerSessionState::create_initial_peer_session_state(
             initial_rx_cursor,
         ));
-        let peer_label = String::from(peer_rec.borrow_peer_name().read_identity_name_str()?);
+        let peer_label = String::from(
+            peer_rec
+                .borrow_peer_display_name()
+                .read_display_name_str()?,
+        );
         lanes.push(RamenVerticalLane::create_vertical_lane(
             peer_label,
             Some(slot_idx),
@@ -1980,8 +2206,8 @@ pub fn run_ramen_tunnel_application() -> Result<(), RamenError> {
     let self_lane_index: Option<usize> = if peer_count < RAMEN_MAX_PEERS {
         let self_label = String::from(
             app_config
-                .borrow_local_self_name()
-                .read_identity_name_str()?,
+                .borrow_local_self_display_name()
+                .read_display_name_str()?,
         );
         let idx = lanes.len();
         lanes.push(RamenVerticalLane::create_vertical_lane(self_label, None));
@@ -2014,6 +2240,7 @@ pub fn run_ramen_tunnel_application() -> Result<(), RamenError> {
     let mut runtime = RamenTuiRuntime {
         app_config,
         local_ip_family,
+        tui_color_palette,
         tx_socket,
         rx_receiver,
         peer_active_endpoints,
@@ -2089,6 +2316,21 @@ pub fn run_ramen_tunnel_application() -> Result<(), RamenError> {
                                 KeyCode::Esc | KeyCode::Enter => {
                                     runtime.command_menu_open = false;
                                 }
+                                KeyCode::Char('r') | KeyCode::Char('R') => {
+                                    runtime.command_menu_open = false;
+                                    if terminal_guard.terminal.clear().is_err() {
+                                        runtime.record_runtime_error(
+                                            RamenError::TuiRenderFrameFailed,
+                                            "menu_redraw_clear",
+                                        );
+                                        runtime.info_bar_message = format_terse_ramen_error_badge(
+                                            RamenError::TuiRenderFrameFailed,
+                                        );
+                                    } else {
+                                        runtime.info_bar_message =
+                                            String::from("Terminal redrawn.");
+                                    }
+                                }
                                 KeyCode::Char('q') | KeyCode::Char('Q') => {
                                     should_exit = true;
                                 }
@@ -2123,6 +2365,16 @@ pub fn run_ramen_tunnel_application() -> Result<(), RamenError> {
                                 }
                                 _ => {}
                             }
+                        }
+                    }
+                    Ok(Event::Resize(_, _)) => {
+                        if terminal_guard.terminal.clear().is_err() {
+                            runtime.record_runtime_error(
+                                RamenError::TuiRenderFrameFailed,
+                                "event_resize_clear",
+                            );
+                            runtime.info_bar_message =
+                                format_terse_ramen_error_badge(RamenError::TuiRenderFrameFailed);
                         }
                     }
                     Ok(_) => {}
@@ -2185,5 +2437,83 @@ mod ramen_tui_tests {
         assert!(is_double_width_cjk_char('麺'));
         assert!(!is_double_width_cjk_char('A'));
         assert!(!is_double_width_cjk_char('5'));
+    }
+
+    #[test]
+    fn rmn_vertical_lane_resize_preserves_existing_cells_and_clamps_cursor() {
+        let mut lane = RamenVerticalLane::create_vertical_lane(String::from("麺客"), Some(0));
+        lane.ensure_lane_grid_dimensions(2, 2);
+
+        lane.enqueue_message_text("あいう");
+        lane.tick_character_reveal(250);
+        lane.tick_character_reveal(500);
+        lane.tick_character_reveal(750);
+
+        // Expand viewport: all placed cells and cursor remain intact.
+        lane.ensure_lane_grid_dimensions(4, 5);
+        assert_eq!(lane.grid_col_count, 4);
+        assert_eq!(lane.grid_row_count, 5);
+        assert_eq!(lane.grid_columns[0][0].unwrap().cell_char, 'あ');
+        assert_eq!(lane.grid_columns[0][1].unwrap().cell_char, 'い');
+        assert_eq!(lane.grid_columns[1][0].unwrap().cell_char, 'う');
+        assert_eq!(lane.cursor_col_from_right, 1);
+        assert_eq!(lane.cursor_row, 1);
+
+        // Shrink viewport: surviving cell stays intact and cursor clamps safely.
+        lane.ensure_lane_grid_dimensions(1, 1);
+        assert_eq!(lane.grid_columns[0][0].unwrap().cell_char, 'あ');
+        assert_eq!(lane.cursor_col_from_right, 0);
+        assert_eq!(lane.cursor_row, 0);
+    }
+
+    #[test]
+    fn rmn_setup_clear_blank_lines_has_exact_24_newlines() {
+        assert_eq!(RAMEN_SETUP_CLEAR_BLANK_LINES.len(), 24);
+        assert!(RAMEN_SETUP_CLEAR_BLANK_LINES.bytes().all(|b| b == b'\n'));
+    }
+
+    #[test]
+    fn rmn_terse_error_badge_formats_code_without_leaking_details() {
+        assert_eq!(
+            format_terse_ramen_error_badge(RamenError::PacketPoly1305AuthFailed),
+            "RMN-34"
+        );
+        assert_eq!(
+            format_terse_ramen_error_badge(RamenError::ConfigColorRgbInvalid),
+            "RMN-128"
+        );
+    }
+
+    #[test]
+    fn rmn_compute_cell_style_scales_from_configured_settled_rgb() {
+        let settled_rgb = (80u8, 215u8, 95u8);
+        let settled_cell = RamenLaneCell {
+            cell_char: '麺',
+            placed_at_millis: 0,
+            is_wrapped_old: false,
+            is_newest_head: false,
+        };
+        assert_eq!(
+            RamenVerticalLane::compute_cell_style(&settled_cell, 5_000, settled_rgb).fg,
+            Some(Color::Rgb(80, 215, 95))
+        );
+
+        let wrapped_cell = RamenLaneCell {
+            is_wrapped_old: true,
+            ..settled_cell
+        };
+        assert_eq!(
+            RamenVerticalLane::compute_cell_style(&wrapped_cell, 5_000, settled_rgb).fg,
+            Some(Color::Rgb(40, 107, 47))
+        );
+
+        let head_cell = RamenLaneCell {
+            is_newest_head: true,
+            ..settled_cell
+        };
+        assert_eq!(
+            RamenVerticalLane::compute_cell_style(&head_cell, 5_000, settled_rgb).fg,
+            Some(Color::Rgb(255, 255, 185))
+        );
     }
 }
