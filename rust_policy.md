@@ -8,450 +8,9 @@
 - https://github.com/lineality/modes_and_case_handling
 - https://github.com/lineality/modes_and_case_handling/blob/main/mode_case_handling_framework_summary.md
 
-# HIX Heatmap Indices for Compute (Project Outline)
-*"Somebody wakeup HIX."*
+---
 
-### Liebig-Barrel, Physical, Data, Code, Compute, Time, Memory Riparian Modeling
-
-hix_heatmap_indices_for_compute.rs
-hix.exe
-
-##### 2026.11.01-... Geoffrey Gordon Ashbrook
-
-
-#### Preamble Notes:
-
-- Liebig's Barrel: https://en.wikipedia.org/wiki/Liebig%27s_law_of_the_minimum 
-
-- Holzmann: https://spinroot.com/gerard/pdf/P10.pdf 
-
-- HIX is focused on the Rust-language. It could be more abstractly (as another separate scope/project, or purely for comparison-planning-design discussion) for odin-lang, zig-lang, c, etc.
-
-
-
-# Mapping Code Performance
-
-Goal: A tool-set to analyze and report on code performance behavior to be able to improve code design.
-
-Part of the context here is what might be seen as an array of ~modes, styles, and contexts, comparing and combining modes of what might be described as Development-Modes of code with (what might be described as) Implementation/Context type "modes."  By visualizing this design/development/deployment/improvement/maintenance problem-space landscape, we might be able to better focus on various needs and goals and their priorities. For example, what information/data are we using to navigate and decide within this problem space? This array can be seen as a data-information-question array: Do data compellingly suggest that there is work to be done (or not) in any of these areas? What are leads to look at? What are 'smoking guns'? Etc. What is ambiguous? What are tradeoffs, etc? 
-
-| Implementation-Context Mode | Test / Analysis Mode | Debug Mode | Production Release Mode |
-| :--- | :--- | :--- | :--- |
-| **1. Classic Single-Thread, Single-Core, Scale-less Generic-Uniform-Load Mode** | | | |
-| **2. Secure & Hot Regions Mode** | | | |
-| **3. Multi-Core, Multi-Thread, Scale-Dependent Mode** | | | |
-| **4. Stateless Parallel Lambda-Mode** *(e.g., Erlang-style for high telecom-scale)* | | | |
-| **5. GPU / TPU / _PU Parallel Mode** | | | |
-
-
-#### X axis: Holzmann-Type Development-Modes
-
-1. Test/Analysis Mode
-2. Debug Mode
-3. Production Release Mode
-
-#### Y Axis: Implementation-Context Modes
-
-1. Classic Single-Thread, Single-Core, Scale-less Generic-Uniform-Load Mode: maximizing stack pre-allocation, minimizing heap allocation, etc.
-2. Secure & Hot Regions Mode: Branchless conditionals, cache management, prediction-anticipation management, loop unrolling, optimized types and calculations, inline/naked assembly language, etc. 
-3. Multi-Core, Multi-Thread, Scale-Dependent Mode
-4. Stateless Parallel (CPU ?) Lambda-Mode (Where scale justifies creating maybe like erlang for telecom industry)
-5. GPU/TPU/_PU Parallel Mode: Cuda Kernals & PTX, AMD ROCm, etc.; unified memory systems, etc. 
-
-(x and y are arbitrary here.)
-
-
-
-In this context, this idea is to (baby steps from crude starting point) explore systems, focusing on Rust, to get eval/analytics numbers on such things as:
-
-
-# hix_heatmap_indices_for_compute: empirical and dynamic code analysis 
-
-The 'indices' aspect of this, beyond providing various raw-data for human interpretation, is somewhat aspirational but perhaps can be achieved by disambiguating different areas for indices where what they represent can be notably different.
-
-
-Raw-Type Indices:
-1. Count-Heat-Index Per Loop & Function
-2. Time-Heat-Index Per Loop & Function
-3. Some Count Heat Function(s) Per Loop & Function
-4. Inner-Element-Heat within Notable Loops & Functions
-
-
-
-
-Interpretive Indices: Good vs. Bad Indices
-A critical distinction between types of indices is the basic distinction between saying that a loop or function is prominent and should be vs. saying that a given region is prominent and it should not be, indicating that something should be changed. This may be similar to saying highly-represented in a neutral way, vs. something being over-represented in a pejorative way. 
-
-
-
-
-
-0. Dashboard, Report-Organization: Useful presentation and exploration of data. E.g. Specific types and sub-types of head and tracing back what/where was measured how. (terminal/TUI, file(e.g. json), HTML, PDF)
-
-1. Primary Count-Hot: execution frequency profiling (relative count-heat)
-
-2. Secondary Time-Hot: execution time profiling (relative per-count time-heat)
-
-3. Meta Heat, Count + Time: count alone and time alone may not surface combined-priminance.
-e.g. ~ (maybe)
-total_site_time ≈ site_call_count × avg_time_per_call
-run_share  = total_site_time / total_time
-
-#### performance quadrant:
-- High count, high time/call
-- High count, low time/call
-- Low count, high time/call
-- Low count, low time/call
-
-4. (Optional/Theoretical) Tertiary Element-Hot: Specific Hot/Lag region analysis: what in/around/about a hot/lag function/loop is the issue? There may (or may not) be some cases where this is feasible; doubtless there are many cases where this is not feasible and unambiguous. 
-
-5. (Very Theoretical) Supplemental: Suggestions: Specific Hot/Lag region analysis: what in/around/about a hot/lag function/loop is the solution? (Interesting to think about but probably only very rarely clear.)
-
-
-Primary, Secondary & Meta data are the empirical experiments to generate data and standard-report those data: the data based on which decisions are made.
-
-Tertiary and Supplemental are the fuzzy areas for human-use of the primary-secondary results, which in most cases will be too vague to automate. There may however be some common-cases where common-recommendations/best-practice are available.
-
-These parts may also frame out MVP steps, with some Dashboard/Report (terminal/TUI, file(e.g. json), HTML, PDF) existing at each stage.
-
-- MVP 1.1: Primary Count
-- MVP 1.2: Secondary Time
-- MVP 1.3: Meta-Data Calculations
-- MVP 1.4: Tertiary
-- MVP 1.5: Supplemental
-
-
-It is somewhat open-ended how to use the quad-report, in terms of the overall scope of making a Liebig's Barrel model of how the code runs. Are there big gaps or only small ones? How many gaps are there? Is the barrel a normal barrel with microscopic gaps, or a ravaged-skeleton with vastly different cooper-lengths? Could/should this be scored? Is this unavoidable or preventable? etc.
- 
-1. There is some low-hanging fruit, such as top-N for three high areas, and maybe bottom-N for low-low. 
-2. There is overall meta-data about that part of the quad (e.g. how much of the time/cpu/ram is 'high high' using? 1% vs. 99%? How many of the functions/loops are in each quad? etc.
-3. There may also be other uses such as boundaries/clusters. E.g. possibly, in the case of a program that is already optimized the boundary/transition/riparian-zone between each quad might be 'smooth' and gradual. Whereas a program with some extremely un-optimized parts might have larger disjunction/clustering between the loops/functions that are in one or another quad. 
-
-Ideally this could be tailored towards 'preventable issues to be fixed' vs. 'inevitable natural differences in loop/fn heat' 
-
-Two possible 'modes' for using this tool are:
-1. Looking at heat, which might or might not be natural differences (you can't tell unless you look) (maybe the default)
-2. Identifying patterns or signatures that are not just 'places to look for issues that might not exist' but that are likely issues themselves detected directly. (maybe speculative)
-
-#### Maybe: 
-- Level 1 Macro (MVP): Function-Loop Level Maps, Scores
-- Level 2 (Zoom-in): Inside Hot Functions & Loops: Maps, Scores
-
-
-# MVP Overview:
-
-
-#### count, report, and analyze these metrics:
-
-1. raw count: how often each function is called 
-2. raw count: how often is each region run
-3. derived: Scale thresholds: Does the scale of use justify taking a different approach (or having an alternate path, e.g. the classic CPU vs. GPU load pivot, where above a given scale GPU is cheaper, but before that it is more expensive (maybe erlang type cpu/distributed lambda-function-abstraction is similar?)
-
-
-#### Report can include:
-1. raw count, percent, log per "function" 
-2. raw count, percent, log per 'loop'/region
-3. maybe included above or separate, some indication of use-thresholds... (e.g. enough scale for more-parallel use?)
-
-Q: What represents a hot-region to be re-designed... maybe largely a human choice? or... some thresholds?
-
-Q: detecting regions to track other than loops (or specific loops)
-
-- Maybe some other analysis to see if a region is worth monitoring... 
-
-e.g. Loop vs. Function:
-A function may only run once but still contain a hot-loop
-but a not-loop function... will at least on a first pass be counted as spotted? So maybe only loops and functions (not other regions) to be counted?
-
-
-
-#### Primary Analysis: 
-'heat map' of functions and loop counts: Relative Heat Counts, Logs, Percents, for N-time or N-max-loops (u32)
-
-#### Secondary Analysis: 
-Lag-Map: How-Slow: a super-duper-slow function/loop might not be called that many times because it is so slow. 
-
-#### Meta-Analysis: 
-Where to improve how?
-In some cases another step of digging may be needed: e.g. If a given function is hot or laggy, what exactly in/about that function is the issue/solution?
-
-
-
-### Analysis that scales with sanity: for small or large projects
-- Tiny-Slim Projects: Tunnels: https://github.com/lineality/tunnels 
-- Medium-Slim Projects: Lines, FF, Uma; 
-https://github.com/lineality/lines_editor, 
-https://github.com/lineality/ff_file_manager_minimal_rust 
-- Variable Size Projects: https://github.com/lineality/granmo_model_nlp_classifier_rust 
-- Larger Projects: https://github.com/pumpkin-mc/pumpkin
-
-
-## Overall Workflow:
-
-For design we will consider two general approaches, of which a hybrid may (or may not) eventually be used. 
-1. Using Rust compile tools to inspect without modifying code.
-2. Adding measurement-inspection code to a repo.
-
-
-## Naive Approach 1:
-
-Use a rust compiler flag 
-```shell
--C instrument-coverage
-```
-
-to count each function/loop
-
-This should produce a .profraw file.  
-Then using an LLVM tool such as llvm-cov export or cargo llvm-cov --json, 
-export/convert the .profraw file into readable json.
- 
-
-(note: this may not be able to count 'regions' of a function/loop specified for deeper analysis, which may eventually be needed to analyze and compare parts of a given function/loop)
-
-For time, run the repo using a 'profiler' such as samply or perf.
-
-'samply' exports to a Gecko JSON format. (maybe)
-Maybe easier to use (linux, macOS(bsd), windows-os
-
-'perf' exports using either a perf script or text report. (?)
-output may be less standardized.
-
-Both ~should record data including a usable/comparable source file path, line numbers and / or "function" names.
-
-(note by claude:
-```
-To keep perf manageable:
-
-POC-2a: self time only. Sample without call graphs and attribute each sample to its leaf frame. This is a tiny parse with small files, and it cannot fail because of unwinding.
-POC-2b: inclusive time. Use frame-pointer call graphs (-C force-frame-pointers=yes), never DWARF unwinding. Cap the stack depth per sample, which keeps loops bounded.
-```
-
-## Naive Approach 2:
-
-1. Make an ephemeral copy (or copies) of a repo
-2. Inject into that test-repo time/count code to record analytics 
-3. Crunch the numbers
-4. Publish a report
-
-e.g. deterministically generate a file-system and lookup for 
-
-A. for each function & loop what is the path & code line-start
-
-B. for each 'loop' what is the path & code-line start
-
-maybe C. a quick loop-up table set to go from number/id to path
-
-e.g. if counts are made by (separate theoretical options)
-
-A. adding a counter directly to an audit structure in memory (arguably ideal in most cases), or
-
-B. appending to a file, or (rarely or never needed)
-
-C. creating a 'count' stub-file in a directory (may be async-safe) (rarely or never needed)
-
-
-### Four Time Options
-
-Another basic design question is how high/long to count.
-
-Naive Count Parameter A: Count up to a given time-duration
-Naive Count Parameter B: Count up to the first limited reached by any counter
-Naive Count Parameter C: Both A and B, whichever happens first
-
-Or it may be that A is better, assuming that potentially large counts are fine, because it will give a more accurate measure, e.g. 5-10 minutes of program run-time over various behaviors.
-
-
-Naive Count Parameter D: If duration can be arbitrary, then whenever the program is stopped. 
-
-
-### MVP approach to "Observer Effect" modeling and avoidance
-
-compare minimal and complete versions of time-measurements:
-1. coarse boundaries (functions, outer tasks), vs.
-2. more extensive inspection
-
-If there is a difference, that is noted. If there isn't a difference, then that is noted.
-
-
-# Assumptions:
-1. adding code and run-audits will slow down the application, but the idea is to analyse proportional use, not exact real-time
-
-2. For counts, only function and loop counts are needed, not 'region' counts because (the assumption goes) region-counts are included in either function or loop counts. E.g. in terms of overall relative counts, a loop in a rarely called function will be hot, but there is no region in a cold function or cold loop that is hot.
-
-3. semi-assumption: static-analysis will not necessarily tell you about these issues as clearly as empirical data (but some static-analysis might be useful too) ... or maybe that's wrong.
-
-4. Functions here are assumed to be often large/long and performance (not aesthetics) oriented
-
-5. Various existing tools are known/assumed to do some or all of various part of this scope:
-
-- rust-code-analysis crate parses Rust source; reports each function time-span and loop constructs (FOR, WHILE, WHILES, …), with line numbers
-
-- cargo flamegraph, flamegraph-rs, perf, samply: Lag-map
-
-(cargo-perf?) https://docs.rs/cargo-perf/0.5.5/cargo_perf/ "Static analysis for async Rust performance anti-patterns.
-
-cargo-perf complements clippy with checks specific to async code and common loop-related performance issues that clippy doesn’t catch."
-
-- cargo llvm-cov / tarpaulin
-
-- perf annotate: gives source-annotated sample counts
-
-- cargo bench
-
-- DHAT, heaptrack: memory lag analysis
-
-- tokio-console: Async runtime attribution
-
-- Criterion
-
-- callgrind
-
-- cargo-perf lints
-
-- Clippy perf lints
-
-
-6. A given 'region' of code may be implemented in various ways:
-- recursion (banned here)
-- "branched" conditional
-- "branchless" conditional
-- loops
-- stateful
-- stateless
-- oop abstractions aspiring to negative-cost (but aspirations tend to be mental illness in disguise)
-- raw assembler
-- etc.
-
-
-7. Some types/implementations of analysis do not scale well:
-
-- AST: While I assume that some people will want to one-hammer-everything-nails turn this into an AST project, I want to look more closely at where this makes sense or not. E.g. for a small project an AST (or similar model) might help conceptually and practically. However, an initial larger-scale use-case for hix_heatmap_indices_for_compute is https://github.com/pumpkin-mc/pumpkin , where pumpkin-mc is so big that it literally crashes a better than normal computer to just open the zed editor when it runs the Rust Language Server (possibly: to build the AST) to look at a file. 
-
-Part of the core-idea here is analysis that scales with sanity. 
-
-
-8. Scale and separation of processes: It may be that a 'single' analysis is broken up into various parts and steps, such as 'prioritization' steps that eliminate the large numbers of cold functions and loops.
-
-9. Where a time measure needs to be unaffected by the act of measuring then either a separate time-measure process step may be used or it may be an approximation or not possible, this should be clear in the data. E.g. the way that (maybe nested?) test-times may compound may make some times seem longer if they are not time-measured correctly. 
-
-10. Async and counting:
-
-Depending on the case for what is counted and how, in-memory counting may be the least-problematic, and it may be possible in many (not all) cases to count within async (with acceptable side-affects) using code such as this:
-
-(use a HUGE grain of salt for the following brainstorm-code, these were suggested by Gemini)
-
-(only to be used for multithreaded async (such as Tokyo))
-```(grain of salt > from gemini-small-not-smart-model)
-GLOBAL_COUNTERS[SITE_ID].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-```
-
-vs.
-Thread-Local Counters 
-```(grain of salt > from gemini-small-not-smart-model)
-
-Step 1 (The Pad): Every waiter has their own personal notepad in their pocket (THREAD_COUNTERS).
-
-Step 2 (The Mark): Every time an order is placed, the waiter scribbles a tally 
-mark on their own pad ((*THREAD_COUNTERS...)[SITE_ID] += 1). 
-
-Step 3 (The Flush): At the end of the night, all waiters hand their pads to the manager, who sums up the totals onto a master board (GLOBAL AUDIT REPORT).
-How they relate directly in code:
-
-Part 1: The Declaration (Where the private counters live)
-You define the thread-local storage once at the top of your program:
-
-```rust
-thread_local! {
-    // Every OS thread automatically gets its own private copy of this array
-    static THREAD_COUNTERS: std::cell::UnsafeCell<[u64; MAX_SITES]> = 
-        std::cell::UnsafeCell::new([0; MAX_SITES]);
-}
-
-Part 2: The Action (Injected into your functions/loops)
-Whenever a loop or function runs, it runs this line to increment its thread's private slot:
-```rust
-unsafe {
-    (*THREAD_COUNTERS.with(|c| c.get()))[SITE_ID] += 1;
-}
-
-Part 3: The Flush (The collection step)
-At program exit (or when a timer fires), you run a collection function like this:
-```rust
-// A central scoreboard shared across the whole app
-static MASTER_TOTALS: [AtomicU64; MAX_SITES] = ...;
-
-pub fn flush_thread_counters() {
-    THREAD_COUNTERS.with(|local| {
-        let counts = unsafe { &*local.get() };
-        for (site_id, &count) in counts.iter().enumerate() {
-            if count > 0 {
-                // Add this thread's subtotal into the master scoreboard
-                MASTER_TOTALS[site_id].fetch_add(count, Ordering::Relaxed);
-            }
-        }
-    });
-}
-```
-
-11. await time-architecture analysis: a possibly useful (and possibly possible) analysis area is the design and behavior of what is awaiting what for how long. All else optimized, an await-system itself may not be designed correctly.
-
-(maybe... comparing time-stamps at either end of the awaited code?)
-
-12. There may already be tools for this, but A. first, what is this, and B. are existing tools missing or deficient in anything?)
-
-13. Goal: Map and Spot the low hanging Fruit
-As with any "optimization" (or massive-non-optimization issue analysis) the first priority is low hanging fruit and overall perspective. 
-
-Liebig's barrel: https://en.wikipedia.org/wiki/Liebig%27s_law_of_the_minimum  
-
-This tool is not (currently) conceived of as being for cases where everything is already so optimized that it is nearly impossible to unambiguously detect any limiting factor (the barrel already has no non-microscopic gaps). This tool is mainly (currently) for getting some overall data where main-types of big patterns can be generally mapped.
-
-
-
-# Advanced future scope and features:
-- Elaborate multi-phase/step analysis
-- Elaborate scale-difference handling and analysis
-- myriad async related cases and edge cases
-- dwelling on '"real" timing'(usually not a goal at all) vs. 'relative test time approximation'(goal)
-
-
-14. Policy: While having no third-party dependencies is ideal, there is a good chance that well-tested utilities exist (one would hope!) and can be used or cover all or or some of this sketch of scope. It may be possible to use no 3rd party rust crates (or so up to a point).
-
-
-
-# MVP-1 Scope:
-
-1. Use perf tools to look at functions and loops, not (yet, if ever) file-changes for bespoke regions within functions and loops.
-(Claude 5.5 is forever in a flame war with itself between using cargo/samply or perf... I cannot figure out why. cargo/samply maybe used later or in some other cases maybe)
-
-2. Use/Output a parameter-specified Top-N quadrant report, e.g. overall data about each quadrant, and top-N examples of path-to-fn/loop in 3/4 quadrants.
-
-3. For quad 4:4 (low,low) for which there is no need to give examples (though 
-one or two might be academically useful in terms of looking at the bottom N lowest of the low...) the low/low portion of the quadrant could contain some overall metrics such as what portion of function / loops are in that group, maybe what portion of time is used by that group (which might be an indicator of how big the gaps are (e.g. if 99.9% of functions and loops are in low, low, that's probably a good sign... maybe). (Note: maybe there should be a high-level quad for overall data for all four regions?)
-
-4. "You're a wizard, Heatmap!": Make a wizard_cli_module.rs, a Q&A bash-using module for (fedora) linux that can be called by main to semi-automate the overall process (including checking to see that things are installed). E.g. Q&A -> What is the path to the crate you want to test (required)? Is this default path to save the results-files ok (y/n)? [] Is this default path to save the report files ok (y/n)? [] etc. Store files in a standard modeling_data dir. (As the overall process grows, having a clear cli-wizard will be important for practical use, standardized use, and arguably repeat/audit/re-test use. (e.g. possibly having, saving and (re) running (sharing, etc) a wiz_config_{} file (whatever format). 
-
-5. Time/duration of test probably should be included...
-
-6. Choice of and use of perf over samply should be fully explained/documented.
-
-7. No Yard Sale: All run/modeling files should be placed in / accessed from some standard dir such as /modeling_data/ or /modeling_data/ that is safely git-ignored: preferred 'modeling_data' or 'modeling_files' or just 'modeling'
-
-
-# Not in MVP-1:
-1. super-nuanced async/atomic/concurrent/parallel analysis
-
-
-# Far Out of Scope (currently):
-1. automated fixes or actions on original code itself (suggestions are in scope)
-2. replacing or reinventing existing tools / features
-3. languages other than Rust
-4. a 'heavy AST', type-analysis, etc.
-5. extremely arcane/exotic use-cases
-6. per-line analysis is not anticipated (that might go along with only within specific regions within functions/loops, which is all future scope)
-
-
+https://github.com/lineality/modes_and_case_handling/blob/main/mode_case_handling_framework_summary.md
 #### mode_case_handling_framework_summary
 
 
@@ -504,25 +63,42 @@ one or two might be academically useful in terms of looking at the bottom N lowe
 
 
 ### Enforced-Custom-Types & Value-Integrity:
-- Use `struct`/`enum`/`impl` to enforce value boundaries for inputs and intermediate values. This ensures invalid states (including bit-flips, corruption) are caught and handled as errors, not passed silently.
+- Use `struct`/`enum`/`impl` to enforce value boundaries for inputs and intermediate values, for compile-time value and logic guards, and for value-creation-time value guards. Manual re-checks can be designed and implimented to check and guard against out-of-range (but not in-range) value-changes.
 - required: add a validity-recheck into the .get() method
+- Use of Types in Struct (Compiler Wrangling): A re-checked field stored as int type (or array of int-type) (u8, i32, etc.); value bit pattern is converted to enum / NonZero / bool inside accessor after recheck; rechecked value cannot be stored as enum, bool, char, NonZero*, or Option<NonZero*> because compiler may assume those types tautologically hold legal bit patterns (i.e. check dropped by compiler) (e.g. corrupted Some(NonZeroU32) is read as None)
+- Compiler Note: a compiler may remove a value re-check if seen as logically redundant. Circumvensions may be convoluted.
 - Optionally use a .validity_recheck() method
 - While a custom type in Rust can enforce and validate that a value is within the definition boundaries, this check only happens once when the constructor is run ( .new() ), assuming that the constructor was correctly written to carry out that check correctly. If memory-corruption happens after that initial check there are no automatic checks that will catch that the value is now invalid (e.g. as the value is returned from and accepted by another function). Additional .validity_recheck() methods can be made and used to manually check at specific points.
 - Using custom types helps to manage compatibility within the design (e.g. narrowing scope of function inputs)
 - vanilla custom types (without additional validity-checks) guard against design errors (coding-mistakes) and 'expected' errors.
 - additional validity-rechecks can add guards against some electrical, hardware, and adversarial based errors, or 'unexpected errors.'
 - Getting and mutation/updating use methods that must be manually designed to check & enforce boundary checks and validity.
+  
 #### Public & Private
 - note: the individual rules for structs, enums, impls, and their combinations, vary.
 - A struct CAN be safely pub (so other modules can use the type name in signatures).
 - The struct's inner fields should NOT be pub (so other modules cannot bypass checks).
-- Example of safety for combinations: if an enum variant carries data then do not put raw unbounded primitives inside that; rather, put a bounded struct inside.
+- Enum variants (that carry data): Variant's data must be a custom struct, not a bare integer.
+  - This: `Command::SetSpeed(Speed)` — a `Speed` can only be created by its constructor, which checks the value.
+  - Not this: `Command::SetSpeed(u32)` — the u32 can hold any value, and nothing ever checks it.
+  - E.g. `Speed` struct's private field is an integer (`value: u32`) (not as an enum, bool, char, or NonZero type). (Reason: Every bit pattern of an integer is a "legal" value. If such an 'always legal' stored value is later (out of bounds) corrupted, then `Speed`'s accessor method can still detect out-of-range values and return error code.)
+
+  ```rust
+  pub enum Command {
+      SetSpeed(Speed),   // custom struct inside the variant, not a bare u32
+      Stop,
+  }
+
+  pub struct Speed {
+      value: u32,        // private; integer storage; checked by new() and get()
+  }
+  ```
 
 ### Three-Level Recovery Hierarchy ("Let It Fail & Recover")
 Production-release failures should fit one of three bounded recovery tiers:
 - Recovery Tier 1: Micro-Retry (Local) — If err.is_retryable() is true, a caller repeats the bounded operation (with backoff/sleep).
 - Recovery Tier 2: Step Fallback / Safe Degradation (Subsystem) — This is at a level above which any retry-errors would be thrown. If non-retryable, or retry attempts are exhausted, the subsystem safely aborts the current command, and handles what to do next. This is highly case dependent, and might include trying another function, reverting to a previous state, exiting silently, etc. Some internal state may need to be reset. Ultimately move on with or without logging the case or "error."
-- Recovery Tier 3: Macro Re-initialization — An outer loop reinitializes state and continues execution without halting. The largest case for Tier 3 reboots the entire program.
+- Recovery Tier 3: Macro Re-initialization — An outer loop reinitializes state and continues execution without halting. The largest case for Tier 3 reboots the entire program. Note: If the process itself has terminated (e.g. stack overflow, out of memory, or any panic when panic = "abort"), such a full-restart must come from outside the program (e.g. systemd, a hardware watchdog timer, or a parent process).
 
 #### Recovery & State-Recovery:
 Recovery tiers represent functional layers of 'state' in terms of 'recovery levels' to plan for, e.g. what to do when some state-values may not exist. Tier 1 covers the state in question. Tiers 2 and 3 range from small to large 'reboot/retry' scales up to the whole program. Full system restart will likely often have at least some state that it can be restarted with (resulting in no noticeable interruption), sometimes implying that state should be managed outside of retry-loops, to retain intact values.
@@ -548,7 +124,7 @@ Recovery tiers represent functional layers of 'state' in terms of 'recovery leve
   `Display` impl (for human-readable text) is compiled only for debug/test builds.
 
 #### Error Sites & Propagation:
-- Unique codes permit use of '?' because the unique code of the root-cause error is preserved (not obscured) by propagating the error.
+- '?' passes a code up unchanged: the error-code identifies the cause site, but not the exact call site that led there. Tradeoffs: What is best to show is a per-function choice (see full mode case handling docs for more).
 - If an error site is of note, that site needs to throw a specific error code.
 - This acts as a proxy for manually checking for most internal-invariant type issues.
 
@@ -589,7 +165,7 @@ pub enum YourProjectError {
 ```rust
 if !condition {
     #[cfg(debug_assertions)]
-    eprintln!("ACRO-101: detail: {}", value);
+    eprintln!("ACRO-{}: fn_name: {}", YourProjectError::AcroFnCondition.code(), value_being_checked);
     return Err(YourProjectError::AcroFnCondition);
 }
 ```
@@ -600,7 +176,7 @@ match fallible_call(input) {
     Ok(v) => Ok(v),
     Err(_detail) => {
         #[cfg(debug_assertions)]
-        eprintln!("ACRO-101: {}", _detail);
+        eprintln!("ACRO-{}: fn_name: {}", YourProjectError::AcroFnCondition.code(), _detail);
         Err(YourProjectError::AcroFnCondition)
     }
 }
@@ -621,73 +197,23 @@ match fallible_call(input) {
 #### See:
 - https://github.com/lineality/rust_lang_rules
 
+---
+Full v22
+
+https://github.com/lineality/modes_and_case_handling/blob/main/README.md
+
 
 (Under Construction)
 ### Modes & Case Handling Framework 
 2026 Geoffrey Gordon Ashbrook
 
-# Four Levels of State Recovery:
-1. Error Correcting Code
-2. Single Value Retry/Recovery
-3. Block/Process Retry/Recovery
-4. Larger-Scale recovery loops, and state used, including the entire application.
+# Modes and Case-Handling
 
-Where standard type of recovery-handling are:
-1. Panic & core-dump (not for production-release)
-2. Return an Error (that then needs to be handled/recovered-from)
-3. Reconstruct state from other data and move on. (e.g. error-correcting codes)
-4. Re-try an earlier process (N times)
-5. Use a default value and move on.
-6. Do nothing and move on. (e.g. if the process was a 'window-dressing' feature that in no way cascades issues for future state)
+#### Framework/Template for Mode & Case Handling:
+- 3 Modes
+- 5 Rules
+- 3 Recovery-Levels
 
-
-TODO:
-- overall bullet points
-- rule 5
-- example of 2-3 functions + error structures
-(maybe unified-example instead of abstract separate examples)
-
-
-1. short bullet-point version before explanation
-2. Having every function-call-result be defined by an enum/struct (some of which may be re-used (e.g. 'can't be zero')
-3. examples
-
-Idea: 
-A. emphasize using an enum/struct/impl (case by case varies) to define the required structure and value boundaries of all function inputs, 
-B. (maybe a separate topic) this a way to enforce handling of 'should not happen' value-changes (such as bit-flips, hardware issues, or adversarial attacks) that could happen to values as they move through functions (e.g. after any given check-point and thereby not caught. Would a struct/impl/enum system require that the value-bounds are continually enforced, allowing a production-safe no-panic/no-crash smooth-handling of all such cases.
-
-
-Note: this might also simplify value and input-checking... (more details on how?)
-
-New 'rules for modes' rule:
-debug-mode can try to 'assert'(panic) expected or unexpected issues
-
-Rule 5. value-integrity via enforced-custom-types
-integrity of value-parameters required for inputs to functions, and for values generated by function-calls within functions, should use structure-enforced-types using structs, impls, and enums (where appropriate), so that any (expected or 'cannot-happen') issue-case-error with that value will automatically trigger a handled-case/error-result and not silently pass along invisibly-invalid data-values.
-
-or
-
-Rule 5. Value Integrity via Enforced Custom Types:
-   Use `struct`/`enum`/`impl` to enforce value boundaries for inputs and intermediate values.
-   Ensures invalid states (e.g., bit-flips, corruption) are caught and handled as errors, not passed silently.
-
-or
-
-Framing Rule 5: Value-Integrity via Enforced-Custom-Types
-
-Problem-Statement: Primitive types (e.g. u32, &str, &[u8]) allow invalid states to travel across function boundaries (Q: to exist inside functions?). Checking preconditions on raw primitives at every function boundary is error-prone, possible (easy) to overlook or forget, and fails to diagnose where issues/corruption occurred (e.g. logical bugs, bitflips, memory issues, etc.).
-
-Rule 5 Solution: Enforce "Parse, Don't Validate" using Newtypes, Non-Zero primitives (NonZeroU32), and bounded enums. A constructor validates untrusted input once and packages it into a verified type with private fields. Internal functions only accept and return these sound types. If an invariant within a custom-type is violated later (e.g., bitflip/memory corruption), the internal requirement-check catches it at the point of use as a distinct error code rather than causing silent corruption or undefined state.
-
-
-
-Three-Level Recovery Hierarchy ("Let It Fail & Recover")
-Every production-release failure resolves into one of three bounded recovery tiers:
-- Tier 1: Micro-Retry (Local) — If err.is_retryable() is true, the immediate caller repeats the bounded operation (with backoff/sleep).
-- Tier 2: Step Fallback / Safe Degradation (Subsystem) — If non-retryable or attempts are exhausted, the subsystem safely aborts the current command, resets its internal state to a known-safe baseline, drops invalid work, and reports the error code up the stack.
-- Tier 3: Macro Re-initialization (Supervisory) — If an unrecoverable invariant/hardware failure occurs, the outer supervisor loop flushes queues, reinitializes the module/device, and continues execution without taking down the entire runtime.
-
-# Modes and Case-Handling in General
 
 ### What are the questions?
 
@@ -706,7 +232,7 @@ Maybe Universal Questions:
 3. How are you managing production-release mode?
 4. Are there (other) modes that this project needs (or does not need)?
 5. How are you using terminology around 'modes' and 'cases, errors, handling,' and 'recovery'?
-6. How do you recover state in the event of "errors" (e.g. 4 levels)?
+6. How do you recover state in the event of "errors"?(e.g. 3 levels)
 7. Stack, Heap, Memory: Are there rules or priorities around using heap and stack memory?
 8. Threads, Concurrency, Atomics: 
 9. Error-tracability: What are your needs and plans for tracing errors?
@@ -715,9 +241,14 @@ Maybe Universal Questions:
 12. Are there language-features that you want to preclude from use for this project (e.g. as part of the above answers)?
 13. What are the pros and cons of different languages and approaches in the context of the above answers?
 
+14. Is it not correct that everyone tautologically assumes that everyone else is explicitly (authoring a spec) or implicitly (adopting some other official spec, or using a 'language' that enforces a spec) manages modes and cases? Yet, even in Rust (which is a language that is supposed to be unusually explicit about clearly handling safety, modes, and cases) simply outlining basic points of management and giving basic examples is perplexingly convoluted and verbose. Yes, added reasoning, detail-exploration, and context is included in this doc, but the 'bullet point summary' version should be able to cover all salient points (of what it is presumed that everyone is already accounting for by some methodology) in about a one-page outline. And where (online, in books, in courses, in code-bases, in project and product planning) is the authorship and enactment of such Mode & Case specification around the world 2026?
+
+
 Where a detailed set of coherent answers to the above questions may constitute a 'framework': The goal of the framework described below is not an attempt to create a one-sized-fits-all meta-uber-TOE-framework, but rather to explore one example of a (hopefully close-ish to) coherent approach expressed in one language (Rust).
 
 Hopefully in future, as more such frameworks are compared, it will become clearer what general-universal questions and aspects there are, if there are common domain specific variations, and which areas are too highly domain specific to try to speak about in general terms. Progress on this is a goal.
+
+
 
 
 #### 'Power of 10' Style Modes and Case-Handling in Rust:
@@ -788,17 +319,57 @@ Per function: The same function source-code compiles into three behaviors. The f
 | **Debug** (debug build, not test) | #[cfg(all(debug_assertions, not(test)))] | invariant: yes (debug_assert!); input-validation: no | allowed | invariant: panic + message; input-validation: eprintln! + error returned |
 | **Production-release** (release) | always-compiled path | **never** | **never** | terse 2-byte error code returned to caller; no terminal print |
 
-Note: This framework assumes there is no additional 'shoot-yourself-in-the-foot' action, such as turning debug-compilation (or test code compilation) on in your production-release.(!) As Steve Gibson of GRC says: "Just because you can does not mean that you should."
-```rust
-// Please do not do this:
+
+### Note: This framework assumes there is no additional 'shoot-yourself-in-the-foot' action, such as turning debug-compilation (or test code compilation) on in your production-release.(!) As Steve Gibson of GRC says: "Just because you can does not mean that you should."
+
+```toml
+# Please do not do this:
 [profile.release]
 debug-assertions = true
 ```
 
+#### Recommended: Settings explicitly in Cargo.toml
+State production-release settings explicitly in the Cargo.toml, even (especially) where they match defaults, so that a change to any of them is visible:
+
+```toml
+[profile.release]
+debug-assertions = false   # debug_assert! and #[cfg(debug_assertions)] code compiled out
+overflow-checks = false    # plain arithmetic wraps; this framework uses checked_* instead
+panic = "unwind"           # see "Panic strategy"
+```
+
+In a Cargo workspace, profiles are read only from the workspace-root Cargo.toml. A [profile.release] section in a member crate's Cargo.toml will be ignored (Cargo prints a warning).
+
+
+#### Panic strategy (panic = "unwind" or panic = "abort")
+
+Where a project goal is to not crash-halt-stop, unwinding may seem less desirable for this framework, but configurations of unwind can be managed to fit the goals of this framework (better than abort-can).
+
+This framework's default-assumptions (real projects will vary) aims for zero panics in production-release, but the standard library and dependencies can still panic. So panic setting decides what happens then (in production-release-mode):
+
+- panic = "unwind" (default): panic unwinds stack of thread it occurs in. A panic in a spawned thread ends only that thread (its JoinHandle::join() returns Err). std::panic::catch_unwind can stop a panic at a chosen boundary, so a Tier-3/Level-3 outer loop can catch it and re-initialize.
+
+- panic = "abort": any panic terminates the whole process immediately. Binaries are smaller, but no in-process recovery is possible.
+
+Some failures terminate the process under either setting: stack overflow, a failed heap allocation (out of memory), and a second panic during unwinding. After the process has terminated, only something outside the program (e.g. systemd, a hardware watchdog timer, or a parent process) can restart it.
+
+### Panic message text: 
+Panic prints its message and source location to stderr by default, which in production-release can expose data. Install a silent panic hook at the start of main (for production-release builds only):
+
+```rust
+fn main() {
+    // Production-release only: suppress panic message text.
+    // (One heap allocation at startup, not in an error path.)
+    #[cfg(not(debug_assertions))]
+    std::panic::set_hook(Box::new(|_info| {}));
+
+    // ...
+}
+```
 
 ### Rules for Modes
 
-1. `debug_assert!` in function bodies must be "gated" using `#[cfg(all(debug_assertions, not(test)))]` so the code does not run in other modes. Debug code by default DOES run in test-mode.
+1. `debug_assert!` in function bodies (that is not intended to run in cargo tests, e.g. that conflicts) must be "gated" using `#[cfg(all(debug_assertions, not(test)))]` so the code does not run in other modes. Debug code by default DOES run in test-mode. Note: cfg(test) applies to 'own-crate' unit tests, not to "integration tests" (e.g. 'tests/' dir, benches, doctests, other crates, etc.)
 
 2. Verbose diagnostics at a failure site are `eprintln!` gated `#[cfg(debug_assertions)]`. They may use heap (`format!`, `.to_string()`) freely — they are excluded from production-release code.
 
@@ -807,6 +378,43 @@ debug-assertions = true
 4. Test-mode code must be gated with #[cfg(test)] and be careful using test-mode tests to debug inside functions. As a rule of thumb, do not use test-mode tests inside functions in stable code, ensuring that all code is testable.
 
 Because production mode is all smooth-cases (effectively silently handling what would be errors), to clearly identify and trace 'errors' test-mode or debug-mode inspection must be used. Values inside a function can only be tested inside a function (i.e. using #[cfg(test)] in the function), in other words: cargo-test is not able to perform tests on specific values at specific places within a function. Only use test-mode inside a function when the desired result of the test is a panic-stack-trace, as this will prevent the rest of the program from running. The risk of stopping the program by using a test-mode test inside a function will prevent later parts of that function from  running. So a cargo-test in a function should be considered a short-term testing-debugging tool (e.g. if you need that stack trace to fix the code, then that is a tool in your toolbox to use), but once the code is stable then (unless in exceptional circumstances) test-mode tests inside functions should be avoided so that the entirety of code is testable and there is no 'untested code' region that was behind another test.
+
+Rule 5. Value-Integrity & Enforced-Custom-Types
+Where code can and should enforce value-integrity (e.g. values being outside of a given definition due to design-logic-bugs, bitflips, logical and physical memory issues, etc.) at compile time and run-time:
+
+1. As of late 2026 (Rust-2024 rustc/cargo v1.100.0, Zig v0.17, Odin dev-2026-11) there is no way to automatically protect runtime values
+(Note (late 2026): fil-c might have some run-time guards, and zig might be looking to adopting some of those, but this is in very early development)
+
+2. Compile-time values can be guarded using structure-enforced-types using structs, impls, and enums (in Rust) (TODO: Q: Zig 0.17, Odin?, Fil-c?)
+
+3. In some forms, Non-Automatic manual-enforcement is possible using struct/impl/enum systems. 
+
+#### Manual and Periodic, Not Continual and Automatic:
+As a way to enforce handling of 'should not happen' value-changes (such as bit-flips, hardware issues, or adversarial attacks) that could happen to values as they move through functions (e.g. after any given check-point and thereby not caught, a struct/impl/enum system does not automatically require that the value-bounds are continually enforced, but can be used to manually check and enforce at specific points (e.g. at the beginning of function to check what is being passed in) to move towards a production-safe no-panic/no-crash smooth-handling of more such cases of invisibly-invalid data-values/memory-state being caught and smoothly-handled as errors, not passed silently (or resulting in a halt/crash/panic).
+
+A constructor for a custom-type performs one run-time value check for custom-types at the time-place-point of value-creation that validates untrusted input (only once) and packages it into a (one-time) verified type. Internal functions can be defined to only accept and return more strictly defined custom-types (not broader generic data-types).
+
+Corruption of values (after creation) is partially possible to guard and handle if optionally built. In some ways emulating the constructor's check, this can check some definition-bounds, but cannot simply identify if an in-bounds corruption-change occurred. (Methods such as error-correcting-codes [ECC] and/or parallel check-values might be used to identify in-bounds changes.) 
+
+
+# Three-Level Process-Recovery Hierarchy ("Let It Fail & Recover")
+Every production-release failure resolves into one of three bounded recovery tiers. Any level (if especially levels 1 and 2) might also make use of 'Value-Check & Value-Recovery' mechanisms as well (see appendix). 
+- Level 1 Recovery: Micro-Retry (Local) — If err.is_retryable() is true, the immediate caller repeats the bounded operation (with backoff/sleep).
+
+- Level 2 Recovery: Step Fallback / Safe Degradation (Subsystem) — If non-retryable or attempts are exhausted, the subsystem safely aborts the current command, resets its internal state to a known-safe baseline, drops invalid work, and reports the error code up the stack.
+
+- Level 3 Recovery: Macro Re-initialization (Supervisory) — If an unrecoverable invariant/hardware failure occurs, the outer supervisor loop flushes queues, reinitializes the module/device, and continues execution without taking down the entire runtime.
+
+#### Standard types of recovery-handling include:
+1. Panic & core-dump (not for production-release)
+2. Return an Error (that then needs to be handled/recovered-from)
+3. Attempt repair, reconstruct state from other data and move on. 
+4. Re-try the failed process (N times)
+5. Backtrack and retry from a lower level.
+6. Attempt value-check and value-recovery as part of retrying a process.
+7. Use a default value and move on.
+8. Do nothing and move on. (e.g. if the process was a 'window-dressing' feature that in no way cascades issues for future state)
+9. Log / terminal print
 
 
 ### Disambiguation & Vocabulary 
@@ -863,7 +471,7 @@ to do each type of check.
   Default debugging for input-validation should be non-fatal (eprintln + return) to provide debug-data without panic-halting. 
   Case by case, if a panic-backtrace provides the data needed then panic-assert (for debug) is an option.
   
-- **Internal invariant** (a value that in a perfect-world 'cannot happen' but that in real life can be the result of a bitflip, hardware failure, adversarial attack, undefined behavior, or other corruption): all three modes apply — debug_assert, test assertion on the
+- **Internal invariant** (a value that in a perfect-world 'cannot happen' but that in real life can be the result of a logic-bug elsewhere in code, a bitflip, hardware failure, adversarial attack, or other corruption): all three modes apply — debug_assert, test assertion on the
   returned value, and the always-compiled production-release catch. a defensive should-not-happen-check
 
 #### Classification heuristic to decide which pattern to use:
@@ -896,6 +504,15 @@ same enum variants, so error codes are globally unique and consistent.
 // builds only. In a production-release build no Debug impl exists, so no
 // variant-name strings are baked into the binary — and any stray `{:?}`
 // on a YourProjectError in production-release code fails to compile (intended guard).
+//
+// Why `any(test, debug_assertions)` here but only `debug_assertions` on
+// Display and eprintln!: the `test` arm lets this crate's unit tests use
+// assert_eq! under `cargo test --release` (worth running: release builds
+// wrap on overflow instead of panicking). Display and eprintln! are not
+// needed for that, so they stay debug-only.
+// Integration tests (tests/ directory) do NOT get the `test` arm, so under
+// `cargo test --release` they must compare codes, not variants:
+//     assert_eq!(result.err().map(|e| e.code()), Some(NNN));
 #[cfg_attr(any(test, debug_assertions), derive(Debug))]
 
 // Always available, in every build:
@@ -956,6 +573,7 @@ pub type Result<T> = std::result::Result<T, YourProjectError>;
 4. The number to meaning table lives in the enum's doc comment. It is
    DOCUMENTATION, not shipped binary data.
 
+
 ### Display: for debug builds only
 
 ```rust
@@ -978,24 +596,41 @@ Production-Release binaries can therefore safely contain no error strings.
 A production-release-build log or an info-bar shown to the user can show the error-code-number (e.g. `101`). The number can be looked-up in the Error-Code-Table. 
 
 
-
-
-
 #### Render the number without heap:
 
 ```rust
 /// u16 → decimal ASCII in a stack buffer. No heap. Panic-free.
-fn u16_to_decimal(mut value: u16, buf: &mut [u8; 5]) -> &str {
-    let mut start = buf.len();
-    if value == 0 { start -= 1; buf[start] = b'0'; }
-    else {
-        while value > 0 && start > 0 {
-            start -= 1;
-            buf[start] = b'0' + (value % 10) as u8;
-            value /= 10;
+/// Written without indexing, plain arithmetic, or `as` casts,
+/// so it passes the lints in "Enforcing the Bans with Lints".
+fn u16_to_decimal(value: u16, buf: &mut [u8; 5]) -> &str {
+    let mut remaining = value;
+    let mut start: usize = buf.len(); // 5: a u16 has at most 5 decimal digits
+
+    // Bounded: `start` decreases by 1 each pass; the loop exits when
+    // remaining == 0, or returns "?" if start would go below 0.
+    loop {
+        // checked_rem / checked_div cannot fail here (divisor is the constant 10).
+        let digit = remaining.checked_rem(10).unwrap_or(0);
+        remaining = remaining.checked_div(10).unwrap_or(0);
+
+        start = match start.checked_sub(1) {
+            Some(next) => next,
+            None => return "?",
+        };
+        match buf.get_mut(start) {
+            Some(slot) => *slot = b'0'.wrapping_add(u8::try_from(digit).unwrap_or(0)),
+            None => return "?",
+        }
+
+        if remaining == 0 {
+            break;
         }
     }
-    std::str::from_utf8(&buf[start..]).unwrap_or("?")
+
+    match buf.get(start..) {
+        Some(bytes) => std::str::from_utf8(bytes).unwrap_or("?"),
+        None => "?",
+    }
 }
 ```
 
@@ -1037,38 +672,100 @@ impl YourProjectError {
             | YourProjectError::IoPermissionDenied
             | YourProjectError::IoOther
             | YourProjectError::Fs32tFromStrInputTooLong
-            | ... => false,
-            // NO wildcard -> adding a variant is 
+            /* | ...remaining variants... */ => false,
+            // NO wildcard -> adding a variant is
             // a compile error until classified
+        }
     }
-}
 }
 ```
 
 Retry loops branch on the output of is_retryable() (bounded loop, production-release catch for bad arguments):
 
 ```rust
-fn run_with_retry(max_attempts: u32) -> Result<T> {
-    // Requirement-check: max_attempts >= 1.
-    // INPUT VALIDATION — produces code 200, never panics.
-    // This guard guarantees the loop runs at least once, so `attempt >= max_attempts`
-    // cannot be spuriously true on the first iteration.
+/// Runs `operation` up to `max_attempts` times.
+/// Retries only errors where `is_retryable()` is true.
+/// Returns the last error when attempts are exhausted.
+pub fn run_with_retry<T, F>(max_attempts: u32, mut operation: F) -> Result<T>
+where
+    F: FnMut() -> Result<T>,
+{
+    // --- Check: max_attempts >= 1 ---
+    // input validation — a request for zero attempts is contradictory.
+    // Without this check, max_attempts == 0 would still call operation()
+    // once (on failure, `1 >= 0` would then end the loop).
     if max_attempts == 0 {
+        // Do not hard code a 2nd source of truth for the code.
         #[cfg(debug_assertions)]
-        eprintln!("RETRY-200: run_with_retry: max_attempts == 0");
+        eprintln!("RETRY-{}: run_with_retry: max_attempts == 0", YourProjectError::RetryMaxAttemptsZero.code());
         return Err(YourProjectError::RetryMaxAttemptsZero);
     }
 
-    let mut attempt = 1;
+    let mut attempt: u32 = 1;
     loop {
         match operation() {
             Ok(v) => return Ok(v),
             Err(e) if attempt >= max_attempts => return Err(e), // exhausted: return last error
-            Err(e) if e.is_retryable() => { /* sleep / backoff */ attempt += 1; }
+            Err(e) if e.is_retryable() => {
+                /* sleep / backoff */
+                // Cannot overflow here (attempt < max_attempts <= u32::MAX),
+                // but checked_add keeps the no-plain-arithmetic rule uniform.
+                attempt = match attempt.checked_add(1) {
+                    Some(next) => next,
+                    None => return Err(e),
+                };
+            }
             Err(e) => return Err(e),                            // permanent: fail fast
         }
     }
 }
+```
+
+#### Arbitrary examples of Corresponding additions to the enum's io block:
+(Append new numbers, do not renumber.)
+
+```rust
+    // io categories (mapped from io::ErrorKind at failure sites)
+    IoInterrupted      = 1,   // retryable
+    IoWouldBlock       = 2,   // retryable
+    IoTimedOut         = 3,   // retryable
+    IoConnectionReset  = 4,   // retryable
+    IoConnectionAborted = 5,  // retryable
+    IoBrokenPipe       = 6,   // retryable
+
+    IoNotFound         = 50,
+    IoPermissionDenied = 51,
+    IoAlreadyExists    = 52,
+    IoInvalidInput     = 53,
+    IoInvalidData      = 54,
+    IoUnexpectedEof    = 55,
+    IoOther            = 99,   // explicit policy bucket: non-retryable by rule
+```
+
+Matching arms in `is_retryable`:
+(no-wildcard `match` forces these to be classified)
+
+```rust
+    pub fn is_retryable(self) -> bool {
+        match self {
+            YourProjectError::IoInterrupted
+            | YourProjectError::IoWouldBlock
+            | YourProjectError::IoTimedOut
+            | YourProjectError::IoConnectionReset
+            | YourProjectError::IoConnectionAborted
+            | YourProjectError::IoBrokenPipe => true,
+
+            YourProjectError::IoNotFound
+            | YourProjectError::IoPermissionDenied
+            | YourProjectError::IoAlreadyExists
+            | YourProjectError::IoInvalidInput
+            | YourProjectError::IoInvalidData
+            | YourProjectError::IoUnexpectedEof
+            | YourProjectError::IoOther
+            /* | ...remaining non-io variants... */ => false,
+            // NO wildcard -> adding a variant is a compile error until classified.
+        }
+    }
 ```
 
 ### The io boundary rule
@@ -1127,52 +824,6 @@ impl YourProjectError {
 }
 ```
 
-#### Arbitrary examples of Corresponding additions to the enum's io block:
-(Append new numbers, do not renumber.)
-
-```rust
-    // io categories (mapped from io::ErrorKind at failure sites)
-    IoInterrupted      = 1,   // retryable
-    IoWouldBlock       = 2,   // retryable
-    IoTimedOut         = 3,   // retryable
-    IoConnectionReset  = 4,   // retryable
-    IoConnectionAborted = 5,  // retryable
-    IoBrokenPipe       = 6,   // retryable
-
-    IoNotFound         = 50,
-    IoPermissionDenied = 51,
-    IoAlreadyExists    = 52,
-    IoInvalidInput     = 53,
-    IoInvalidData      = 54,
-    IoUnexpectedEof    = 55,
-    IoOther            = 99,   // explicit policy bucket: non-retryable by rule
-```
-
-Matching arms in `is_retryable`:
-(no-wildcard `match` forces these to be classified)
-
-```rust
-    pub fn is_retryable(self) -> bool {
-        match self {
-            YourProjectError::IoInterrupted
-            | YourProjectError::IoWouldBlock
-            | YourProjectError::IoTimedOut
-            | YourProjectError::IoConnectionReset
-            | YourProjectError::IoConnectionAborted
-            | YourProjectError::IoBrokenPipe => true,
-
-            YourProjectError::IoNotFound
-            | YourProjectError::IoPermissionDenied
-            | YourProjectError::IoAlreadyExists
-            | YourProjectError::IoInvalidInput
-            | YourProjectError::IoInvalidData
-            | YourProjectError::IoUnexpectedEof
-            | YourProjectError::IoOther
-            /* | ...remaining non-io variants... */ => false,
-            // NO wildcard -> adding a variant is a compile error until classified.
-        }
-    }
-```
 
 ### Notes:
 - Retry classifications above are arbitrary examples, not framework-rules
@@ -1236,47 +887,106 @@ and the check happened inside that function.
 The function you called handed you a 'success-or-failure' result. 
 
 
-### Avoid '?' if Obscures error
-Use of '?' can be in tension or conflict with at least two of this framework's  goals / mechanisms (per-site variants, mode-gated diagnostics). Using '?' might reintroduce untraceable, unaudited propagation. In other cases not using '?' might create redundant error-data not directed at the original source if that can be propagated. Real life tends to be full of strange cases. 
-- '?' should be avoided where it would obscure an error.
+## Communicating Errors "Clearly"
 
-Matching each call with a clear error pointing to that case improves transparency and communication.
+There is context, there are trade-offs, and specific design decisions shape how errors and cases are handled per mode (the whole narrative here). 
+
+### Use of '?'
+
+Case by case: Do not use '?' if doing so would obscure a case, error, or issue (or if an exact site is absolutely needed for a production error (and '?' would obscure that)). It is often best to pass an error along clearly, to raise it clearly, e.g. with '?', e.g. so that the problem that was raised is not obscured (e.g. life in the not-production-appropriate world of python (where none of the modes focused on here are clearly handled well)). 
+
+For example, what are the choices and tradeoffs for production vs. debug mode where a root-source-cause error code is not the same as a site-of-issue code, e.g. a function (with one code (set)) is called in more than one place, and that code is passed on.
+
+E.g. Where the same code may be raised at multiple sites:
+- In Production-Release Mode: A production log (or, if more rarely, program exit upon error) will report the shared root code, not which of the N sites raised that code. 
+- In Debug-Mode: Debug-prints to log and or terminal (e.g. `eprintln!`) CAN supplement the report by identifying the exact site.
+- In Test-Mode you can get a full panic stack trace.
+
+If trace/site-detailed debugging can be done (fittingly) in Debug-Mode, I am guessing that is often a good compromise, e.g. selecting the tradeoff of potentially information preserving brevity for production errors that are not meant to be a full trace.
+
+Possibly important note: This may also be a critical point in arguing for context and project specific design, e.g. for Performant-Flat-ness and against ideological reifications like dogmatic-arbitrary DRY and arbitrary maximalist separation of pedantic 'concerns.' Having the necessary code live natively with a native error-code at each site (so long as that does not confuse or obstruct the compiler or performance-optimization) may (in some cases) be most appropriate. The other side to Casey Muratori's demonstrations that fragmented functions hamstring compilers is that such theoretically "same-ish" functions are (at times) in reality NOT the same when (and exactly how) those (differently implemented) functions get compiled into assembly and machine code, per hardware. One abstraction function used in five places might more appropriately be five unique sites with unique assembly architectures that only share an abstractly taxonomic familiarity with each other (such as a top down view of biology showing that worms and primates are effectively the same single abstract 'concern').
+
+If there is a particular set of tradeoffs where [knowing the specific] site is looking to be critical, that may be an indication that functions need to be flattened and less fragmented. This may (speculatively) be more important for 'hot' regions of code, or (conversely) to safety-critical rare 'cold' regions.
+
+Contrary-wise again, for security sensitive code where performance and debugging are less important than not-exposing potentially security-relevant information about the issue, production messages might be designed to be less site-specific (with other resulting costs being considered worth it). 
+
+
+#### Common issues obscuring real [causes of] 'errors':
+1. ~Remapping / rerouting: e.g. .map_err(|_| SomeOtherCode) replaces the root cause with a not-the-cause code / message / response / handling (try/except is jungle of edge-cases, silent-cases, masked-cases, and missed-cases)
+2. Collapse: One generic code (ok_or(ValIndexOutOfBounds)) used at dozens of sites, so a code no longer identifies a site.
+3. Re-printing: Diagnostics printed at every level of propagation bury the first/real code/message.
+
+
+### Choosing production-release error-codes (and use of '?')
+
+Test mode and debug mode can show more testing and debugging feedback (it's in the name), such as panic stack traces, and eprintln diagnostics, debug logs, etc.
+
+Production-release "returns" (or logs) only an error-code, so each project needs to decide what that production-release error-code should reveal or conceal.
+
+#### Common choices:
+
+A. Reuse a function in several places, and return that 'root' function's error-code (e.g. passed up with '?').
+   - This error-code says what went wrong and the root-source of detection, but not which call site(s) led there.
+
+
+B. Flatten: write similar functionality natively at each place it is used, each with its own error-codes.
+   - The error-code identifies the exact place.
+   - This may go along with writing code that compiles for better performance optimization (not as fragmented).
+
+C. Assign a call-site error-code that deliberately hides the cause (e.g. for security).
+   - The caller sees only that this call site failed, not the root cause. This may be done to conceal, or in some cases knowing which caller is having an issue may be more valuable than knowing the root. (E.g. the root cause may be a routine value-clearing or logging function that is called in hundreds of places, and you might need to know which place it failed and where in that caller.)
+   - This can be a deliberate choice, unlike the accidental/problematic remapping of error-codes. See: "Common issues obscuring real [causes of] 'errors'".
+
+#### Foreign errors (io::Error, Utf8Error, library errors) and '?'
+'?' works on a foreign error only if the project has written a From impl for it (e.g. one that calls from_io_kind).
+- With a From impl: '?' works, and every call of that type shares the same error-codes (choice A).
+- Without one: '?' does not compile, so each call site must choose its error-code explicitly (choice B or C).
+- Some projects deliberately write no 'From' impls for foreign errors, so that `?` on a foreign error fails to compile and every foreign error must be assigned an error-code at its call site.
+
+Choices can differ per function within a project.
+
+Security-sensitive projects may value having fewer distinct error-codes (see above).
+
+
 
  
 ### The If-Detection-Pattern 
 This pattern is for checks that are a condition written as an if statement. 
 e.g. ("is X length ≤ 42?", "is Y denominator 0?")
 
+```rust
 // --- Check: <the required condition, in words> ---
 // <input validation | internal invariant> — <one line: why this check exists>
-
-// Internal invariants ONLY (omit this line for input validation):
-// panics in debug builds; compiled out of test and production-release builds.
-#[cfg(all(debug_assertions, not(test)))]
-debug_assert!(condition, "ACRO-NNN: fn_name: detail {}", value);
-
 if !condition {
-    // Debug/test diagnostic is permitted to format text (heap OK) 
-    // because this line
+    // Debug/test diagnostic. May format text (heap OK) because this line
     // is compiled out of production-release builds entirely.
-    // Note: single source of truth for number must be enforced,
-    // no hard-coding of code-numbers in messages
+    // Do not hard code a 2nd source of truth for the code.
     #[cfg(debug_assertions)]
-    eprintln!("ACRO-{}: fn_name: detail: {}", YourProjectError::AcroFnCondition.code(), value);
+    eprintln!("ACRO-{}: fn_name: {}", YourProjectError::AcroFnCondition.code(), value_being_checked);
+
+    // Internal invariants ONLY (delete these lines for input validation):
+    // panics in debug builds; compiled out of test and production-release builds.
+    // Do not hard code a 2nd source of truth for the code.
+    #[cfg(all(debug_assertions, not(test)))]
+    debug_assert!(false, "ACRO-{}: fn_name: {}", YourProjectError::AcroFnCondition.code(), value_being_checked);
 
     // Compiled in EVERY build; the only response that exists in
     // production-release: return the 2-byte code. No print, no heap.
     return Err(YourProjectError::AcroFnCondition);
 }
 
+```
+
 Every detection-site gets a cargo test asserting the returned value:
 
 ```rust
 #[test]
 fn acro_fn_rejects_condition_with_code_nnn() {
-    let err = the_function(bad_input).unwrap_err();
-    assert_eq!(err, YourProjectError::AcroFnCondition);
-    assert_eq!(err.code(), NNN);
+    let result = the_function(bad_input);
+    // .err() avoids requiring Debug on the success type (unwrap_err would).
+    assert_eq!(result.err(), Some(YourProjectError::AcroFnCondition));
+    // Guards the append-only rule: fails if the code number is ever changed.
+    assert_eq!(YourProjectError::AcroFnCondition.code(), NNN);
 }
 ```
 
@@ -1359,18 +1069,19 @@ All three modes live in the
 match fallible_call(input) {
     Ok(value) => Ok(value),   // or continue using `value`
     Err(_detail) => {
+        // Verbose diagnostic, heap OK, compiled out of production-release.
+        // Runs in debug and test builds; placed first so it prints
+        // before the debug-build panic below.
+        // Do not hard code a 2nd source of truth for the code.
+        #[cfg(debug_assertions)]
+        eprintln!("ACRO-{}: fn_name: {}", YourProjectError::AcroFnCondition.code(), _detail);
+
         // Debug Mode: panic in debug builds ONLY (not test, not production-release).
         // `debug_assert!(false, ...)` is the standard way to panic from
         // inside an Err arm; it compiles out of production-release builds.
+        // Do not hard code a 2nd source of truth for the code.
         #[cfg(all(debug_assertions, not(test)))]
-        debug_assert!(false, "ACRO-NNN: fn_name: {}", _detail);
-
-        // Verbose diagnostic, heap OK, compiled out of production-release.
-        // For an internal invariant this runs in TEST builds only: in a debug build
-        // the debug_assert!(false, …) above panics first, so execution never reaches here.
-        #[cfg(debug_assertions)]
-        eprintln!("ACRO-NNN: fn_name: {}", _detail);
-
+        debug_assert!(false, "ACRO-{}: fn_name: {}", YourProjectError::AcroFnCondition.code(), _detail);
 
         // Production-release Mode: terse code. No heap. No PII. No print.
         Err(YourProjectError::AcroFnCondition)
@@ -1389,9 +1100,9 @@ match fallible_call(input) {
     Err(_detail) => {
         // NO debug_assert!(false, …) here — this failure is expected, not a bug.
 
-        // Verbose diagnostic, heap OK, compiled out of production-release.
+        // Do not hard code a 2nd source of truth for the code.
         #[cfg(debug_assertions)]
-        eprintln!("ACRO-NNN: fn_name: {}", _detail);
+        eprintln!("ACRO-{}: fn_name: {}", YourProjectError::AcroFnCondition.code(), _detail);
 
         // Production-release Mode: terse code. No heap. No PII. No print.
         Err(YourProjectError::AcroFnCondition)
@@ -1420,10 +1131,29 @@ match fallible_call(input) {
 These operations also panic with no opt-out (so, in production as well), so they should be avoided or handled correctly when used in case-handling:
 let x = buf[i];        // panics if i >= buf.len()   — ALL profiles
 let s = &data[a..b];   // panics if a > b or b > len — ALL profiles
-let q = num / den;     // panics if den == 0         — ALL profiles
-let r = num % den;     // panics if den == 0         — ALL profiles
+let q = num / den;     // panics if den == 0, or (signed types) num == MIN and den == -1 — ALL profiles
+let r = num % den;     // panics if den == 0, or (signed types) num == MIN and den == -1 — ALL profiles
 
-When indexing, slicing, or dividing in production-release, use non-panicking versions of operations: .get() / .get_mut() instead of [], checked_div / checked_rem instead of / and %, split_at_checked instead of split_at.
+
+When indexing, slicing, or dividing in production-release, use non-panicking versions of operations: .get() / .get_mut() instead of [], checked_div / checked_rem instead of / and %, split_at_checked instead of split_at. (These standard-library operations panic in all profiles, importantly each has a non-panicking alternative. This can be easy to miss in a review, because they look like ordinary method calls.)
+
+#### Panic & Non-Panic Alternatives: Other standard-library operations that panic in all profiles, with their non-panicking alternatives
+
+| Panics | Panics-When | Use instead (Non-Panic) |
+|---|---|---|
+| dst.copy_from_slice(src) | lengths differ | check dst.len() == src.len() first (If-Detection-Pattern) |
+| &text[a..b] on a str | a or b is not on a UTF-8 character boundary | text.get(a..b) |
+| cell.borrow_mut() on a RefCell | value is already borrowed | cell.try_borrow_mut() |
+| duration_a - duration_b | result would be negative | duration_a.checked_sub(duration_b) |
+| instant + duration | result overflows | instant.checked_add(duration) |
+| iter.step_by(0), slice.chunks(0), slice.windows(0) | argument is 0 | check the argument is nonzero first |
+| println! / print! | writing to stdout fails (e.g. closed pipe) | writeln!(std::io::stdout(), ...), which returns a Result |
+| std::thread::spawn | the OS cannot create a thread | std::thread::Builder::new().spawn(...), which returns a Result |
+
+Related, not a panic: `as` casts between integer types never panic, but silently truncate (300i32 as u8 is 44). Use u8::try_from(value), which returns a Result.
+
+
+
 
 #### Plain Arithmetic Operators
 Rust's plain arithmetic operators (`+`, `-`, `*`, `<<`, `-x` negation, etc.) have build-profile-dependent behavior that is controlled by `overflow-checks` setting:
@@ -1437,11 +1167,46 @@ With default settings, using plain arithmetic operators:
 - In debug build, `255u8 + 1` panics.
 - In production-release build, `255u8 + 1` evaluates to `0` and execution continues with a wrong value.
 
-So: use checked_add / checked_sub / checked_mul / checked_shl in production.
+Production-release mode uses checked_add / checked_sub / checked_mul / checked_neg / checked_abs / checked_pow / checked_shl / checked_shr. Where wraparound is intended (e.g. hash or checksum arithmetic), use wrapping_methods (wrapping_add, etc.) to make intent clear.
+
+.abs() and .pow() follow the same profile-dependent rule as operators, e.g. i32::MIN.abs() panics in debug-mode, vs. returning i32::MIN in production-release-mode.
+
+A Note on shifts (<< and >>): shifts do not wrap in a two's-complement way. Bits shifted off the end are discarded without panic in each profile (e.g. 0xFFu8 << 1 is 0xFE). For shifts, overflow-checks control a shift amount greater than or equal to bit width. In debug-mode this panics; in production-release-mode the amount is masked to the bit width. E.g. 
+1u8 << 9 is computed as 1u8 << 1, which is 2. checked_shl / checked_shr return None (in such cases).
 
 
+### Enforcing the Bans with Lints
 
-### Appendix 1: Links & References
+Some bans can be automatically checked/enforced with Rust-Clippy linter. Turning lints on makes a violation fail a lint run (instead of depending on a manual review to catch the issue).
+
+#### Most bans in this section can be linter-checked:
+Crate root files (src/lib.rs or src/main.rs) can be configured to cause these violations to raise an error when running `cargo clippy`.
+
+Place at file top: (src/lib.rs or src/main.rs)
+```rust
+#![forbid(unsafe_code)] // or permissive #![deny(unsafe_code)]
+#![cfg_attr(not(test), deny(
+    clippy::unwrap_used,                // .unwrap()
+    clippy::expect_used,                // .expect()
+    clippy::panic,                      // panic!
+    clippy::todo,                       // todo!
+    clippy::unimplemented,              // unimplemented!
+    clippy::unreachable,                // unreachable!
+    clippy::exit,                       // std::process::exit
+    clippy::indexing_slicing,           // buf[i], &data[a..b]
+    clippy::string_slice,               // &text[a..b] on a str
+    clippy::arithmetic_side_effects,    // integer operators that can overflow or panic
+    clippy::cast_possible_truncation,   // `as` casts that can truncate
+))]
+```
+
+Notes:
+- Run `cargo clippy` before production-release builds (e.g. in CI). Lints run under `cargo clippy` (not `cargo build`). 
+- `not(test)`: Means lints are off in cargo-test-mode (test code can use unwrap, indexing, etc.)
+- allowing-unsafe: `deny(unsafe_code)` can be used instead of `forbid(unsafe_code)`: a module that requires unsafe (see Appendix 2, rule 1) can opt out by using `#[allow(unsafe_code)]`, then each such exception is searchable. `forbid` cannot be overridden.
+- Not covered by lints: Heap use in error paths, and the "Panic & Non-Panic Alternatives" table above (copy_from_slice, RefCell::borrow_mut, etc.). (These require manual review.)
+
+## Appendix 1: Links & References
 - https://en.wikipedia.org/wiki/The_Power_of_10:_Rules_for_Developing_Safety-Critical_Code 
 - https://spinroot.com/gerard/pdf/P10.pdf 
 - https://spinroot.com/static/index.html 
@@ -1498,7 +1263,7 @@ Part of having a function be 'focused' means knowing if the function is in scope
 9. Communicate: 
 - Use doc strings; use comments. 
 - Document use-cases, edge-cases, and policies (These are project specific and cannot be telepathed from generic micro-function code. When a Mars satellite failed because one team used SI-metric units and another team did not, that problem could not have been detected by looking at, and auditing, any individual function in isolation without documentation. Breaking a process into innumerable undocumented micro-functions can make scope and policy impossible to track. To paraphrase Jack Welch: "The most dangerous thing in the world is a flawless operation that should never have been done in the first place.")
-- Rather than using '?' for terse function calling, when possible have detailed error handling.
+- Tradeoffs: Decide for each function which error-code the caller should see.
 - Rather than having a result hidden in let _ =, allow that result to be shown in debugging
 
 10. Use state-less operations when possible:
@@ -1506,36 +1271,194 @@ Part of having a function be 'focused' means knowing if the function is in scope
 - expanding state destroys projects with unmaintainable over-reach
 
 
-### Appendix 3: Advanced: using error-catching and error-correcting features to recover from accidental or adversarial value-distortions.
+# Appendix 3: Value-Check & Value-Recovery (speculative first draft)
+
+Advanced: using error-catching and error-correcting features to recover from accidental or adversarial value-distortions.
+
+Note: Managing modes and cases is universally assumed scope (however neglected). 'Value-Check & Value-Recovery' are (as of 2026) not considered to be normal scope accounted for in every library / package / program or module. 
 
 1. redundant-checked values (less likely if both copies altered)
 2. Hamming code value formats
+3. checksum/hash within custom-type struct to confirm that the value was not inadvertently changed as a standalone check-method or built into any use (e.g. update to value) that value-struct.
+
+### Triple-Lock: Value, Hash, ECC
+
+(The term "Triple-Lock" is a nickname or ~mnemonic borrowed from
+the UK's pension-rate's self-correction mechanism. The specific-mechanisms are not meant to be mechanically-similar (or even remotely relevant). 
+The UK Triple-Lock is also an example of technical decision coordination being difficult
+(a.k.a. a serial career-ending political quagmire train wreck). 
+
+
+The basic idea of the "Triple-Lock" is here meant to refer to a triumvirate (or triumvirātus) relationship, not intended to mean that implementations always need to have exactly 3X parts for every value (see examplifications below).
+
+#### Parts: Value, ECC, Hash
+1. 'The Value' (most likely a rust default data-type inside a struct/imp/enum construct; e.g. type:u8, value:42
+
+2. An error-correcting-code version of this value (most likely specific to only this value)
+
+3. A hash/check-sum/check-digit derived from one or more values (as in a value in a struct) (and potentially ECC-values). 
+
+(4. Value scrubbing, defaults, etc. This is perhaps only more distantly connected.)
+
+
+#### There are a number of tradeoffs and balances here:
+- You want to have a single source of truth for a value.
+- You want to have a safety-backup of a value.
+- You want to be able to recover a 'lost' value.
+- You want to be able to validate a value.
+- You want to be able to use the value in a normal/expected format (e.g. you cannot interchange specific typed-values in Rust with error-correcting-code representations of those values).
+- (And you want basic memory-maintainance sanity underlying that value) (e.g. not starting/initializing with an already stale value that you expect to be something else (e.g. zero/false), and not leaving behind a stale or leaked value that will confuse or leak data to someone else)
+
+
+
+#### Categories of Hashes
+
+1. a hash of a program's immutable state (should last lifetime of runtime)
+
+2. hash of const-state values (~all 'constants') (should last lifetime of runtime)
+
+2. mutable state hash
+
+3. a hash of a single struct's state
+
+
+#### Situations:
+1. Values can be [automatically] recovered/re-derived if corrupted (a kind of partial inner-reboot that does not require stopping the program (or the satellite falling out of the sky)
+
+2. Some sort of manual/intervention/action-from-outside-the-program is needed to restore trusted state. (E.g. the name of the user was lost, as the program has no way to 'recover' that automatically, but it could (A. log the error, and B.) re-ask for that datum.
+
+3. 
+
+
+periodic checks (time, process)
+
+one hash and one simple check
+
+could be a lite-wait xor checksum or a Pearson-hash
+
+could be a not-expensive addition to a code-base
+
+e.g. 
+
+
+### Scenario Comparison for Cost-Sanity:
+
+1. heavy checking
+
+For every value stored anywhere, have N duplicate versions of that and constant checks.
+
+Most people's inner-troll probably immediately starts with a rub-goldberg
+version of this as their paradigmatic satire-farce straw-man of value checking. 
+
+We could invent a deliberately comically inefficient version of this, such as where every value has 10 duplicate backup copies and every one of those has checksums and error correcting codes, and all of those also have check-sums with each-other, and everything is constantly checked in the least optimal way in every hot loop. But such a nightmare is likely more analogous to ideological DRY/'concern-separation' where fragmentation is pedantically multiplied with no contextual (or any other kind of) justification. 
+
+A. Most systems kind of work (sometimes) without value-checking.
+B. All value-checking does not need to be heavy-checking.
+C. Heavy checking is probably not needed in most cases.
+D. Contextually-designed heavy-checking may not need to be egregiously inefficient. 
+
+While an ECC is most likely value-specific, hashes can be more flexible.
+You might only need one single hash (not one per value). 
+
+There are also many details around recovery and data-sources. Maybe all you need is one-hash and you can restart the system if there is an issue (that would be a tiny price to pay). Or maybe only a few key values are suitable for ECC, while other values may be disposable or recoverable in other ways. 
+
+
+
+Having two/three values instead of one may use 'more memory', but, is this being pennywise, pound foolish? (Are you fretting over 90 vs. 30 state-values and also planning to automatically import serde, and rand, and chrono, serd_jason, and toml, and tokyo, and walkdir, ... and what happened, I only went to the store to buy milk?)
+
+A. Having 60 u-size values instead of 20 u-size state values is most-likely imperceptibly small in the overall memory footprint of the program. 
+
+B. Most programs apathetically use memory-type allocations that are larger than they need to be: e.g. const u64: 42
+
+C. Most programs are sprawling mazes of nested objects and structs and functions with belligerent antipathy towards memory and performance. THAT is the problem. In most cases a memory-efficient, computationally-optimized, and value-secured program would be much smaller and faster than a 2025-status-quo super-sized spaghetti-milkshake-sandwich. 
+
+
+
+
+
+For a slow safety-critical process, some version of heavy-checking might be fine, but for frivolous programs that are only wanted to be fast, the cost is assumed to be undue. 
+
+
+
+2. light check: 1 hash, 1 check, rare
+
+1. a 'lifetime-static' hash check of immutable initialized state and constants (any values expected to not change during run-time).
+
+2. 
+
+
+E.g. It is probably not unrealistic to imagine a program with one fat-struct containing all or most of the program's state, and where that state is a mix of mutable and immutable values, and where mutable values (on average) change on a scale of hours, not milliseconds or seconds. 
+
+In such a case, how much of a check-burden would it be to have one XOR checksum (or Pearson-Hash) of that state and to check that hash when a given mutable value is updated? This is probably an acceptably small cost (even for a small program, let alone a standard spaghetti bloat fest application). 
+
+If that failed, you could check each value and ECC (checking a few dozen state values would most likely be un-noticable to the user), and the value could be recovered from the ECC (which would very rarely, if ever, happen). This is arguably a 'heavy' value-check (of all values + ecc) yet the cost is probably negligible. (Note: if an immutable struct value was corrupted, there may need to be a struct rebuild or a partial reboot, but given the rareness of memory-corruption this is probably feasible and often would not even be noticed by the user (given that most applications have random 5-sec delays for no known reason).)
+
+
+
+### HIX: The Heat-Index Dimension of the problem-space
+See: https://github.com/lineality/hix_heatmap_indices_for_compute 
+
+Another factor for planning (for example for weighing the cost of value-checking) is where in the code a check might happen: namely, does checking occur N times in a hot-loop (or hot region of code) (where even a moderate cost could be hugely amplified), or does checking occur infrequently in a 'cold' area of code, where even a heavier check would not interfere with usability or overall resource management?
+
+A heat-index type analysis of code may be an important part of designing an appropriate value-check system (to keep cost low).
+
+
+Note: In theory this might be part of an approach for memory-safety and logic-safety, checking that 'values' (or memory regions) are not being changed when they are assumed to not be changed.
+
+
+
+### Appendix 4: Advanced: Erasure of sensitive values as part of handling
+- TODO, pending
+
+
+#### Appendix 5: 
+- example of 2-3 functions + error structures
+- maybe unified-example instead of only abstract separate examples (e.g. an extremely simple crate (hello-world-ish) that demonstrates everything here)
+
+
+# Also See:
+
+- MISRA C / MISRA C++ automotive and industrial coding rules
+- CERT C / CERT C++ Carnegie Mellon's secure-coding standards
+- JSF AV C++ 2005
+- JPL Institutional Coding Standard for C (2009): NASA JPL's standard (builds on 'the Power of 10')
+- AUTOSAR C++14 guidelines: automotive
+- DO-178C, ISO 26262, IEC 61508: Process standards for aviation, automotive, and industrial software (require that coding rules exist but do not supply any?)
+
+#### Rust-specific:
+- Ferrocene (Rust toolchain qualified under ISO 26262 and IEC 61508)
+- Rust Foundation's Safety-Critical Rust Consortium (from 2024, developing Rust coding guidelines)
+- Clippy's "restriction" lint group
+
+---
+
+https://github.com/lineality/rust_lang_rules/blob/main/README.md
 
 #### rust_lang_rules
-(Production-Rust rules of thumb)
+(Rules of Thumb for Production-Release-Rust)
 
 #### Also see [Mode & Case-Handling](https://github.com/lineality/modes_and_case_handling/blob/main/mode_case_handling_framework_summary.md)
 
 # 🦀 Rust Guidelines 🦀:
-- Always best practice.
-- Never ~unsafe code.
+- Always best practice
+- Always follow boy-scout values
+- Never ~unsafe code
+- Prefer this flag:```#![forbid(unsafe_code)]```
+- Strategic & Justified Design: Take performance and security into consideration when designing parts and architectures: Do not follow an ideology such as D.R.Y., OOP, single-responcibility, etc. without an extremely compelling reason (such as performance or a security need) to do so. The concept of 'flat-ness' may apply to function-planning as well as to module-file planning: only if there is an evidience-based compelling performance justification should a function be split into smaller functions (e.g., again, DRY is something that makes sense if and when (and only if and when) there is justification; ideology alone is not justification). As Casey Muratori has argued and demonstrated, fragmenting code into tiny, single-responsibility functions can blind not only humans but the compiler, preventing compilation into correct/optimal machine code. Idiologies such as 'single responcibility' and 'DRY' are addictive to humans (and learned by foundation models) but are at cross-purposes with producing sane, functional, sound, software. Contrary to the junkfood fads and radicalization of 1990-2020, the direction of fixing and improving code is often de-fragmenting blocks of production-functionality. Tactics vs. Strategy: Where project-context is strategy and isolated actions and abstractions in the absence of context are tactics, it is fatally naive and nihilistic to have an ideology that sees the existence of strategy as a part of the world to be scapegoated and eliminated, driving a monist agenda of proliferating ever more, and ever more decontectualized, isolated islands of tactical action and abstraction.
+- Always clear comments
+- Always clear, meaningful, globally unique names (e.g. variables, functions, etc.): Do not give two things one name, do not give one thing two names. "name spaces" are not an exception; No colliding names. No methods named 'get' 'new', 'code', 'error', etc. 
 - Always extensive doc strings: what the code is doing with project-context (Jack Welch is said to have said "The most dangerous thing is something perfectly executed that should never have been done in the first place." The project-context in documentation should elucidate whether something (e.g. a function) is contextually appropriate. If end-user context or crate-goal-context is needed to define what a given function needs to satisfy, that context must be in the documentation.)
-- Always clear comments.
-- Include cargo tests (where possible).
-- Functions should return result (in real life everything will fail at some point).
-- Never remove (current) documentation.
-- Always clear, meaningful, globally unique names (e.g. variables, functions, etc.): Do not give two things one name, do not give one thing two names. "name spaces" are not an exception; no colliding names.
+- Never remove (current) documentation
+- Include cargo tests (where possible)
+- Functions should return result (in real life everything will fail at some point)
 - Always absolute file paths
-- Always error handling
+- Always error/case handling
 - '?' should be avoided where it would obscure an error
 - Never use unwrap (in Production-Release builds / mode; use in Test Mode, cargo-tests, is obviously valid).
-- Always [handle](https://github.com/lineality/modes_and_case_handling) modes (Test Mode | Debug Mode | Production-Release Mode) and cases/errors appropriately, case by case, for that project. (There is no one-size-fits-all lazy-ideology.)
-- Always follow boy-scout values
-- Single-Flat: Default to a single-flat-file module x.rs. The crate src/ contains two files: main.rs and x.rs. main.rs uses "mod x; use x::FUNCTIONNAME;" to run the module. The single-flat-file module x.rs (where x = the name of the module) is portable to be added to other crates and projects).
-- Default to Vanilla-Rust: No third party crates.
-- Justified Design: Take performance and security into consideration when designing parts and architectures: Do not follow an ideology such as D.R.Y., OOP, single-responcibility, etc. without an extremely compelling reason (such as performance or a security need) to do so. The concept of 'flat-ness' may apply to function-planning as well as to module-file planning: only if there is an evidience-based compelling performance justification should a function be split into smaller functions (e.g., again, DRY is something that makes sense if and when (and only if and when) there is justification; ideology alone is not justification). As Casey Muratori has argued and demonstrated, fragmenting code into tiny, single-responsibility functions can blind not only humans but the compiler, preventing compilation into correct/optimal machine code. Idiologies such as 'single responcibility' and 'DRY' are addictive to humans (and learned by foundation models) but are at cross-purposes with producing sane, functional, sound, software.
+- Always [handle](https://github.com/lineality/modes_and_case_handling) modes (Test Mode | Debug Mode | Production-Release Mode) and cases/errors appropriately, case by case, for that project. (There is no one-size-fits-all.)
+- Single-Flat is Default: Default to, e.g., a single-flat-file module x.rs. The crate src/ contains two files: main.rs and x.rs. main.rs uses "mod x; use x::FUNCTIONNAME;" to run the module. The single-flat-file module x.rs (where x = the name of the module) is portable to be added to other crates and projects). Also default to a single flat function (not arbitrarily fragmenting procedures into as many helper micro-functions as possible in the absence practical justification). 
 - Specify development-phase and use-type context (and related design-priorities): POC, MVP-1, use-once, long term production, etc.
-- Prefer this flag:```#![forbid(unsafe_code)]```
+- Default to Vanilla-Rust: No third party crates
 
 # 🦀 10 Rust Rules 🦀:
 1. Avoid Risky Methodologies: 

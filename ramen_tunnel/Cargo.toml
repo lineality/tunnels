@@ -1,0 +1,17 @@
+# cargo.toml, for ramen_tunnel
+[package]
+name = "ramen_tunnel"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+# Used ONLY by src/ramen_tui.rs (MVP-1 rapid-POC exception).
+# src/ramen_otp.rs uses the Rust standard library exclusively.
+ratatui = "0.29"
+crossterm = "0.28"
+
+# Explicit production-release settings per Mode & Case Handling policy.
+[profile.release]
+debug-assertions = false   # debug_assert! and #[cfg(debug_assertions)] compiled out
+overflow-checks = false    # plain arithmetic wraps; crate uses checked_* / wrapping_*
+panic = "unwind"           # allows silent hook + Tier-3 catch_unwind if needed

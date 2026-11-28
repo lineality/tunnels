@@ -31,6 +31,10 @@
 //!   and sent as one fixed-size `PACKET_SIZE`-byte datagram.
 //! - Received text that passes every check is written to stdout. Nothing is
 //!   stored.
+//! - Zero heap in all per-packet production-release paths (stack buffers
+//!   only). Startup calls a few std APIs that allocate internally and cannot
+//!   be avoided in std-only Rust (`std::env::current_exe`; `args_os` in
+//!   Part 9). No project code allocates.
 //!
 //! Features, not bugs:
 //! - No chat history. Once text scrolls off the terminal, it is gone.
@@ -173,8 +177,17 @@
 //! ```
 //!
 //! - Default path: `<directory of the executable>/tunnel.toml` (absolute).
+//!   `std::env::current_exe` resolves symlinks on Linux, so the file is looked
+//!   up next to the real binary, not next to a symlink pointing at it.
 //! - `--config` must be an absolute path (LHF-24).
 //! - There is no built-in default key set; missing keys are errors (LHF-1).
+//! - Numbers (salts, `{name}_val`): decimal without leading zeros (`0` itself
+//!   is fine), or `0x`/`0X` hexadecimal (leading zeros allowed, e.g.
+//!   `0x00000044`). No signs, whitespace, or `_` separators. Quoted numbers
+//!   (`"0x44"`) are accepted (lenient versus strict TOML; documented).
+//! - Each field is found by a separate scan of the file: 19 scans per
+//!   identity, at startup only. If a key appears twice, the first occurrence
+//!   wins (see Part 3b limits).
 //!
 //! ## Modes and Case Handling (this crate)
 //!
@@ -468,6 +481,36 @@ const TOML_U32_VALUE_MAX_BYTES: usize = 32;
 /// Stack buffer size for a built salt suffix (`salt_1` ..= `salt_16`).
 const SALT_SUFFIX_MAX_BYTES: usize = 16;
 
+/// Separator between identity name and field suffix in a TOML key
+/// (`alice` + `_` + `port`).
+const TOML_KEY_SEPARATOR: &[u8] = b"_";
+
+/// Field suffix of an identity's IPv4 address key (`{name}_ip4`).
+const TOML_FIELD_SUFFIX_IPV4: &[u8] = b"ip4";
+
+/// Field suffix of an identity's UDP port key (`{name}_port`).
+const TOML_FIELD_SUFFIX_PORT: &[u8] = b"port";
+
+/// Field suffix of an identity's validation byte key (`{name}_val`).
+const TOML_FIELD_SUFFIX_VALIDATION_BYTE: &[u8] = b"val";
+
+/// Fixed prefix of every salt field suffix. The 1-based decimal index
+/// follows with no leading zero (`salt_1` ..= `salt_16`).
+const TOML_SALT_SUFFIX_PREFIX: &[u8] = b"salt_";
+
+/// Decimal base used to split a salt index into ASCII digits.
+const SALT_SUFFIX_DECIMAL_BASE: usize = 10;
+
+/// Path separator used when joining the executable directory and
+/// `CONFIG_FILE_NAME` (POSIX target).
+const CONFIG_PATH_SEPARATOR: &[u8] = b"/";
+
+/// Radix of plain decimal numeric config values (e.g. `alice_salt_2 = 33686018`).
+const CONFIG_NUMBER_RADIX_DECIMAL: u32 = 10;
+
+/// Radix of `0x`/`0X`-prefixed hexadecimal numeric config values.
+const CONFIG_NUMBER_RADIX_HEX: u32 = 16;
+
 /// First TOML salt index (`{name}_salt_1`). TOML numbering is 1-based.
 const SALT_TOML_INDEX_FIRST: usize = 1;
 
@@ -492,6 +535,14 @@ const PROMPT_INPUT_MAX_BYTES: usize = 128;
 /// >= 256 (e.g. 300 -> 44). The boundary prints `PPT-<code>` to stderr and
 /// exits with this single status instead.
 pub const PROCESS_EXIT_STATUS_FAILURE: i32 = 1;
+
+/// Size of the TOML scanner's stack read chunk.
+///
+/// The v6 scanner issued one read syscall per byte. Reading 512-byte chunks
+/// cuts startup syscalls by about 500x and stays zero-heap. The state machine
+/// is unchanged and is chunk-boundary-agnostic (its state persists across
+/// chunks).
+const TOML_SCANNER_READ_CHUNK_BYTES: usize = 512;
 
 // ----- Compile-time consistency checks ----------------------------------------
 // Evaluated by the compiler only. A violation is a BUILD error, never a
@@ -537,6 +588,7 @@ const _: () = {
     assert!(IDENTITY_NAME_MAX_BYTES + 1 + 7 <= TOML_KEY_MAX_BYTES);
     // Printable range is ordered.
     assert!(ASCII_PRINTABLE_FIRST < ASCII_PRINTABLE_LAST);
+    assert!(TOML_SCANNER_READ_CHUNK_BYTES > 0);
 };
 
 // =============================================================================
@@ -617,13 +669,13 @@ const DECIMAL_DIGIT_ASCII: [u8; 10] = *b"0123456789";
 /// | 101 | ConfigInvalidIp                | IV  | no  | IPv4 text contains a character other than digit or '.' |
 /// | 102 | ConfigInvalidArgs              | IV  | no  | Required identity not provided at prompt |
 /// | 103 | ConfigInvalidToml              | IV  | no  | TOML value bytes are not valid UTF-8 |
-/// | 104 | ConfigExePathFailed            | OS  | no  | Executable dir unresolvable / not UTF-8 / too long |
+/// | 104 | ConfigExePathFailed            | OS  | no  | Executable dir unresolvable / not UTF-8 / not absolute / too long |
 /// | 105 | ConfigNoPeersConfigured        | IV  | no  | Zero peers configured (fail closed) |
 /// | 106 | ConfigValidationByteOutOfRange | IV  | no  | `{name}_val` > 255 |
 /// | 107 | ConfigSaltIndexOutOfRange      | INV | no  | Salt suffix index outside 1..=`SALT_COUNT` |
-/// | 108 | ConfigTomlKeyTooLong           | INV | no  | Built TOML key exceeds `TOML_KEY_MAX_BYTES` |
-/// | 109 | ConfigU32ValueEmpty            | IV  | no  | Numeric value empty after trimming |
-/// | 110 | ConfigU32ValueInvalidDigit     | IV  | no  | Numeric value has an invalid digit |
+/// | 108 | ConfigTomlKeyTooLong           | INV | no  | Built TOML key exceeds `TOML_KEY_MAX_BYTES` or fails recheck |
+/// | 109 | ConfigU32ValueEmpty            | IV  | no  | Numeric value empty (or bare `0x`) |
+/// | 110 | ConfigU32ValueInvalidDigit     | IV  | no  | Invalid digit (incl. sign, space, `_`, decimal leading zero) |
 /// | 111 | ConfigU32ValueOverflow         | IV  | no  | Numeric value exceeds u32 |
 /// | 112 | ConfigIpv4OctetEmpty           | IV  | no  | IPv4 octet is empty (e.g. "1..2.3") |
 /// | 113 | ConfigIpv4OctetLeadingZero     | IV  | no  | IPv4 octet has a leading zero (e.g. "010") |
@@ -642,8 +694,15 @@ const DECIMAL_DIGIT_ASCII: [u8; 10] = *b"0123456789";
 /// | 133 | TomlFileReadFailed             | OS  | no  | I/O error while reading the config file |
 /// | 134 | TomlFieldNotFound              | IV  | no  | Requested key not present |
 /// | 135 | TomlValueExceedsOutputBuffer   | IV  | no  | Value longer than its stack buffer |
-/// | 136 | TomlValueUnterminatedAtEof     | IV  | no  | Value unterminated at end of file |
+/// | 136 | TomlValueUnterminatedAtEof            | IV  | no | Quoted value has no closing quote at end of file |
 /// | 137 | TomlSafetyBudgetExhausted      | IV  | no  | Byte or iteration budget exhausted |
+/// | 138 | TomlScannedValueLengthCorrupt         | INV | no | Scanned-value recheck failed |
+/// | 139 | TomlQuotedValueContainsLineBreak      | IV  | no | Line break inside a quoted value |
+/// | 140 | TomlUnexpectedTextAfterValue          | IV  | no | Non-comment text after a value |
+/// | 141 | TomlReadCountExceedsChunk             | INV | no | Read returned more than chunk size |
+/// | 142 | TomlScannerCounterOverflow            | INV | no | Key-match counter overflow |
+/// | 408 | InternalReplayFilterIntegrityCheckFailed | INV | no | Replay filter index out of range |
+/// | 409 | InternalConfigPathIntegrityCheckFailed   | INV | no | Config path recheck failed |
 /// | 160 | CliFlagMissingValue            | IV  | no  | Flag given without its value |
 /// | 161 | CliValueTooLong                | IV  | no  | Flag value exceeds its buffer |
 /// | 162 | CliTooManyPeers                | IV  | no  | More than `MAX_PEER_TARGETS` `--peer` flags |
@@ -753,9 +812,10 @@ pub enum TunnelError {
     /// Raw TOML value bytes are not valid UTF-8.
     ConfigInvalidToml = 103,
 
-    /// The executable's directory could not be resolved, is not UTF-8, or is
-    /// too long to hold the default config path. There is no relative-path
-    /// fallback (LHF-24); the user may pass `--config` with an absolute path.
+    /// The executable's directory could not be resolved, is not UTF-8, is not
+    /// absolute, or is too long to hold the default config path. There is no
+    /// relative-path fallback (LHF-24); the user may pass `--config` with an
+    /// absolute path.
     ConfigExePathFailed = 104,
 
     /// No peers configured. There are no default keys to fall back to
@@ -770,14 +830,18 @@ pub enum TunnelError {
     /// 1..=`SALT_COUNT`. Only internal bounded loops call it (LHF-11).
     ConfigSaltIndexOutOfRange = 107,
 
-    /// INV: a built TOML key exceeded `TOML_KEY_MAX_BYTES`. Unreachable with
-    /// validated identity names (see the const check on key length).
+    /// INV: a built TOML key exceeded `TOML_KEY_MAX_BYTES`, or a `BuiltTomlKey`
+    /// failed its length/tail recheck. Unreachable with validated identity
+    /// names (see the Part 4 const check on key length).
     ConfigTomlKeyTooLong = 108,
 
-    /// Numeric TOML value is empty after trimming whitespace and quotes.
+    /// Numeric TOML value is empty, or is a bare `0x`/`0X` with no digits.
+    /// No trimming is performed: whitespace is an invalid digit (110).
     ConfigU32ValueEmpty = 109,
 
-    /// Numeric TOML value contains a non-decimal or non-hex digit.
+    /// Numeric TOML value contains a byte that is not a digit of its radix.
+    /// This includes signs, whitespace, `_` separators, and leading zeros in
+    /// decimal (e.g. `007`; hex leading zeros such as `0x0044` are allowed).
     ConfigU32ValueInvalidDigit = 110,
 
     /// Numeric TOML value exceeds `u32::MAX`.
@@ -822,6 +886,36 @@ pub enum TunnelError {
     /// the most likely blank-key mistake (same spirit as LHF-1: no weak keys
     /// by default).
     ConfigSaltSetAllZero = 122,
+
+    // (block 130-150, after TomlSafetyBudgetExhausted = 137)
+    /// INV: a `ScannedTomlValue` failed its recheck (length > buffer or
+    /// non-zero tail).
+    TomlScannedValueLengthCorrupt = 138,
+
+    /// A quoted value contains a line break before its closing quote. Values
+    /// are single-line only.
+    TomlQuotedValueContainsLineBreak = 139,
+
+    /// Text other than whitespace or a `#` comment follows a value on its line
+    /// (e.g. `alice_port = 40001 junk`). Strict: nothing is silently ignored.
+    TomlUnexpectedTextAfterValue = 140,
+
+    /// INV: `Read::read` reported more bytes than the chunk buffer holds
+    /// (violates the std `Read` contract).
+    TomlReadCountExceedsChunk = 141,
+
+    /// INV: the scanner's key-match counter overflowed (keys are at most
+    /// `TOML_KEY_MAX_BYTES`, so this is unreachable).
+    TomlScannerCounterOverflow = 142,
+
+    // (block 400-499, after InternalPeerRosterFull = 407)
+    /// INV: `ReplayFilter` write index out of range. Recovery (Part 8): Tier 3
+    /// reset of the filter object, which briefly re-opens the replay window
+    /// for packets accepted in the last `TIMESTAMP_WINDOW_SECONDS`.
+    InternalReplayFilterIntegrityCheckFailed = 408,
+
+    /// INV: a `ConfigFilePath` failed its integrity recheck.
+    InternalConfigPathIntegrityCheckFailed = 409,
 
     // (in block 400-499, after InternalErrorCodeRenderFailed = 400)
     /// INV: a `Port` failed its integrity recheck (complement mismatch or zero).
@@ -1036,6 +1130,13 @@ impl TunnelError {
             | TunnelError::InternalSaltSetIntegrityCheckFailed
             | TunnelError::InternalPeerRosterIntegrityCheckFailed
             | TunnelError::InternalPeerRosterFull
+            | TunnelError::TomlScannedValueLengthCorrupt
+            | TunnelError::TomlQuotedValueContainsLineBreak
+            | TunnelError::TomlUnexpectedTextAfterValue
+            | TunnelError::TomlReadCountExceedsChunk
+            | TunnelError::TomlScannerCounterOverflow
+            | TunnelError::InternalReplayFilterIntegrityCheckFailed
+            | TunnelError::InternalConfigPathIntegrityCheckFailed
             | TunnelError::InternalErrorCodeRenderFailed => false,
             // NO wildcard: a new variant is a compile error until classified.
         }
@@ -1069,7 +1170,11 @@ impl TunnelError {
                 Some(digit) => digit,
                 None => {
                     #[cfg(all(debug_assertions, not(test)))]
-                    debug_assert!(false, "PPT-400: render_code_decimal: checked_rem failed");
+                    debug_assert!(
+                        false,
+                        "PPT-{}: render_code_decimal: checked_rem failed",
+                        TunnelError::InternalErrorCodeRenderFailed.code()
+                    );
                     #[cfg(debug_assertions)]
                     eprintln!(
                         "PPT-{}: render_code_decimal: checked_rem failed",
@@ -1082,7 +1187,11 @@ impl TunnelError {
                 Some(quotient) => quotient,
                 None => {
                     #[cfg(all(debug_assertions, not(test)))]
-                    debug_assert!(false, "PPT-400: render_code_decimal: checked_div failed");
+                    debug_assert!(
+                        false,
+                        "PPT-{}: render_code_decimal: checked_div failed",
+                        TunnelError::InternalErrorCodeRenderFailed.code()
+                    );
                     #[cfg(debug_assertions)]
                     eprintln!(
                         "PPT-{}: render_code_decimal: checked_div failed",
@@ -1096,7 +1205,11 @@ impl TunnelError {
                 Some(index) => index,
                 None => {
                     #[cfg(all(debug_assertions, not(test)))]
-                    debug_assert!(false, "PPT-400: render_code_decimal: cursor underflow");
+                    debug_assert!(
+                        false,
+                        "PPT-{}: render_code_decimal: cursor underflow",
+                        TunnelError::InternalErrorCodeRenderFailed.code()
+                    );
                     #[cfg(debug_assertions)]
                     eprintln!(
                         "PPT-{}: render_code_decimal: cursor underflow",
@@ -1110,7 +1223,11 @@ impl TunnelError {
                 Some(ascii) => *ascii,
                 None => {
                     #[cfg(all(debug_assertions, not(test)))]
-                    debug_assert!(false, "PPT-400: render_code_decimal: digit lookup failed");
+                    debug_assert!(
+                        false,
+                        "PPT-{}: render_code_decimal: digit lookup failed",
+                        TunnelError::InternalErrorCodeRenderFailed.code()
+                    );
                     #[cfg(debug_assertions)]
                     eprintln!(
                         "PPT-{}: render_code_decimal: digit lookup failed for {}",
@@ -1124,7 +1241,11 @@ impl TunnelError {
                 Some(slot) => *slot = ascii_digit,
                 None => {
                     #[cfg(all(debug_assertions, not(test)))]
-                    debug_assert!(false, "PPT-400: render_code_decimal: buffer index failed");
+                    debug_assert!(
+                        false,
+                        "PPT-{}: render_code_decimal: buffer index failed",
+                        TunnelError::InternalErrorCodeRenderFailed.code()
+                    );
                     #[cfg(debug_assertions)]
                     eprintln!(
                         "PPT-{}: render_code_decimal: buffer index {} failed",
@@ -1144,7 +1265,8 @@ impl TunnelError {
             #[cfg(all(debug_assertions, not(test)))]
             debug_assert!(
                 false,
-                "PPT-400: render_code_decimal: digits remain after loop"
+                "PPT-{}: render_code_decimal: digits remain after loop",
+                TunnelError::InternalErrorCodeRenderFailed.code()
             );
             #[cfg(debug_assertions)]
             eprintln!(
@@ -1159,7 +1281,11 @@ impl TunnelError {
             Some(bytes) => bytes,
             None => {
                 #[cfg(all(debug_assertions, not(test)))]
-                debug_assert!(false, "PPT-400: render_code_decimal: final slice failed");
+                debug_assert!(
+                    false,
+                    "PPT-{}: render_code_decimal: final slice failed",
+                    TunnelError::InternalErrorCodeRenderFailed.code()
+                );
                 #[cfg(debug_assertions)]
                 eprintln!(
                     "PPT-{}: render_code_decimal: final slice from {} failed",
@@ -1248,7 +1374,6 @@ impl std::fmt::Display for TunnelError {
             TunnelError::TomlFileReadFailed => "TOML scanner: I/O error while reading",
             TunnelError::TomlFieldNotFound => "TOML scanner: key not found",
             TunnelError::TomlValueExceedsOutputBuffer => "TOML scanner: value exceeds buffer",
-            TunnelError::TomlValueUnterminatedAtEof => "TOML scanner: value unterminated at EOF",
             TunnelError::TomlSafetyBudgetExhausted => "TOML scanner: safety budget exhausted",
             TunnelError::CliFlagMissingValue => "CLI flag missing its value",
             TunnelError::CliValueTooLong => "CLI value too long",
@@ -1281,6 +1406,26 @@ impl std::fmt::Display for TunnelError {
                 "peer roster integrity recheck failed"
             }
             TunnelError::InternalPeerRosterFull => "append to full peer roster",
+            TunnelError::TomlValueUnterminatedAtEof => {
+                "TOML scanner: quoted value unterminated at EOF"
+            }
+            TunnelError::TomlScannedValueLengthCorrupt => {
+                "TOML scanner: scanned value recheck failed"
+            }
+            TunnelError::TomlQuotedValueContainsLineBreak => {
+                "TOML scanner: line break inside quoted value"
+            }
+            TunnelError::TomlUnexpectedTextAfterValue => {
+                "TOML scanner: unexpected text after value"
+            }
+            TunnelError::TomlReadCountExceedsChunk => "TOML scanner: read count exceeds chunk",
+            TunnelError::TomlScannerCounterOverflow => "TOML scanner: counter overflow",
+            TunnelError::InternalReplayFilterIntegrityCheckFailed => {
+                "replay filter integrity recheck failed"
+            }
+            TunnelError::InternalConfigPathIntegrityCheckFailed => {
+                "config path integrity recheck failed"
+            }
         };
         write!(formatter, "PPT-{}: {}", self.code(), description)
     }
@@ -1340,8 +1485,8 @@ const _: () = {
 /// to other crates.
 mod validated_config_types {
     use super::{
-        IDENTITY_NAME_MAX_BYTES, IPV4_OCTET_COUNT, IPV4_OCTET_MAX_DIGITS, MAX_PEER_TARGETS,
-        SALT_COUNT, SALT_GROUP_SIZE, TunnelError,
+        CONFIG_PATH_MAX_BYTES, IDENTITY_NAME_MAX_BYTES, IPV4_OCTET_COUNT, IPV4_OCTET_MAX_DIGITS,
+        MAX_PEER_TARGETS, SALT_COUNT, SALT_GROUP_SIZE, TunnelError,
     };
     use std::net::{Ipv4Addr, SocketAddrV4};
 
@@ -2595,6 +2740,176 @@ mod validated_config_types {
     }
 
     // -------------------------------------------------------------------------
+    // ConfigFilePath
+    // -------------------------------------------------------------------------
+
+    /// A validated ABSOLUTE config file path (project rule: always absolute
+    /// file paths), stored in a fixed stack buffer with complements.
+    ///
+    /// Project context: the TOML scanner only accepts this type, so it can
+    /// never be given a relative path. Relative paths are rejected rather
+    /// than resolved against the working directory, which varies by how the
+    /// binary is launched (LHF-24).
+    ///
+    /// Not validated here: existence and permissions (opening the file
+    /// reports 132).
+    #[cfg_attr(any(test, debug_assertions), derive(Debug))]
+    #[derive(Clone, PartialEq, Eq)]
+    pub(super) struct ConfigFilePath {
+        /// Path bytes; the first `config_path_len` are the path, the rest 0.
+        config_path_bytes: [u8; CONFIG_PATH_MAX_BYTES],
+        /// Bytewise complement of `config_path_bytes`.
+        config_path_bytes_complement: [u8; CONFIG_PATH_MAX_BYTES],
+        /// Path length in bytes (1..=CONFIG_PATH_MAX_BYTES).
+        config_path_len: usize,
+        /// Bitwise complement of `config_path_len`.
+        config_path_len_complement: usize,
+    }
+
+    impl ConfigFilePath {
+        /// Validates and stores an absolute config path.
+        ///
+        /// # Errors (input validation)
+        /// - `ConfigPathTooLong` (119): longer than `CONFIG_PATH_MAX_BYTES`.
+        /// - `ConfigPathNotAbsolute` (121): does not start with '/'
+        ///   (includes empty).
+        pub(super) fn parse_absolute_config_path(
+            path_text: &str,
+        ) -> Result<ConfigFilePath, TunnelError> {
+            let path_text_bytes: &[u8] = path_text.as_bytes();
+
+            // --- Check: fits the fixed buffer ---
+            if path_text_bytes.len() > CONFIG_PATH_MAX_BYTES {
+                #[cfg(debug_assertions)]
+                eprintln!(
+                    "PPT-{}: parse_absolute_config_path: {} bytes > max {}",
+                    TunnelError::ConfigPathTooLong.code(),
+                    path_text_bytes.len(),
+                    CONFIG_PATH_MAX_BYTES
+                );
+                return Err(TunnelError::ConfigPathTooLong);
+            }
+
+            // --- Check: absolute (starts with '/'); empty fails here too ---
+            if path_text_bytes.first() != Some(&b'/') {
+                #[cfg(debug_assertions)]
+                eprintln!(
+                    "PPT-{}: parse_absolute_config_path: not absolute: {:?}",
+                    TunnelError::ConfigPathNotAbsolute.code(),
+                    path_text
+                );
+                return Err(TunnelError::ConfigPathNotAbsolute);
+            }
+
+            let mut config_path_bytes: [u8; CONFIG_PATH_MAX_BYTES] = [0u8; CONFIG_PATH_MAX_BYTES];
+            for (destination_byte, source_byte) in
+                config_path_bytes.iter_mut().zip(path_text_bytes.iter())
+            {
+                *destination_byte = *source_byte;
+            }
+            let mut config_path_bytes_complement: [u8; CONFIG_PATH_MAX_BYTES] =
+                [0u8; CONFIG_PATH_MAX_BYTES];
+            for (complement_byte, path_byte) in config_path_bytes_complement
+                .iter_mut()
+                .zip(config_path_bytes.iter())
+            {
+                *complement_byte = !*path_byte;
+            }
+
+            let config_path_len: usize = path_text_bytes.len();
+            Ok(ConfigFilePath {
+                config_path_bytes,
+                config_path_bytes_complement,
+                config_path_len,
+                config_path_len_complement: !config_path_len,
+            })
+        }
+
+        /// Rechecks integrity: complements match, length in bounds, starts
+        /// with '/', tail is zero.
+        ///
+        /// # Errors
+        /// `InternalConfigPathIntegrityCheckFailed` (409, internal invariant).
+        pub(super) fn recheck_config_path_integrity(&self) -> Result<(), TunnelError> {
+            let length_complement_matches: bool =
+                self.config_path_len == !self.config_path_len_complement;
+            let bytes_complement_match: bool = self
+                .config_path_bytes
+                .iter()
+                .zip(self.config_path_bytes_complement.iter())
+                .all(|(path_byte, complement_byte)| *path_byte == !*complement_byte);
+            let length_in_bounds: bool =
+                self.config_path_len >= 1 && self.config_path_len <= CONFIG_PATH_MAX_BYTES;
+            let starts_with_slash: bool = self.config_path_bytes.first() == Some(&b'/');
+            let tail_is_zero: bool = self
+                .config_path_bytes
+                .iter()
+                .skip(self.config_path_len)
+                .all(|tail_byte| *tail_byte == 0);
+            let path_is_intact: bool = length_complement_matches
+                && bytes_complement_match
+                && length_in_bounds
+                && starts_with_slash
+                && tail_is_zero;
+
+            // --- Check: stored path intact (internal invariant) ---
+            #[cfg(all(debug_assertions, not(test)))]
+            debug_assert!(
+                path_is_intact,
+                "PPT-{}: recheck_config_path_integrity failed",
+                TunnelError::InternalConfigPathIntegrityCheckFailed.code()
+            );
+            if !path_is_intact {
+                #[cfg(debug_assertions)]
+                eprintln!(
+                    "PPT-{}: recheck_config_path_integrity: len_cmp={} bytes_cmp={} len_ok={} slash={} tail={}",
+                    TunnelError::InternalConfigPathIntegrityCheckFailed.code(),
+                    length_complement_matches,
+                    bytes_complement_match,
+                    length_in_bounds,
+                    starts_with_slash,
+                    tail_is_zero
+                );
+                return Err(TunnelError::InternalConfigPathIntegrityCheckFailed);
+            }
+            Ok(())
+        }
+
+        /// Returns the path as `&str` after an integrity recheck (no heap).
+        ///
+        /// # Errors
+        /// `InternalConfigPathIntegrityCheckFailed` (409).
+        pub(super) fn get_config_path_str(&self) -> Result<&str, TunnelError> {
+            self.recheck_config_path_integrity()?;
+
+            let path_slice: &[u8] = match self.config_path_bytes.get(..self.config_path_len) {
+                Some(slice) => slice,
+                None => {
+                    #[cfg(debug_assertions)]
+                    eprintln!(
+                        "PPT-{}: get_config_path_str: slice out of bounds",
+                        TunnelError::InternalConfigPathIntegrityCheckFailed.code()
+                    );
+                    return Err(TunnelError::InternalConfigPathIntegrityCheckFailed);
+                }
+            };
+            // Built from &str, so always UTF-8; checked anyway (internal invariant).
+            match std::str::from_utf8(path_slice) {
+                Ok(path_str) => Ok(path_str),
+                Err(_utf8_detail) => {
+                    #[cfg(debug_assertions)]
+                    eprintln!(
+                        "PPT-{}: get_config_path_str: {}",
+                        TunnelError::InternalConfigPathIntegrityCheckFailed.code(),
+                        _utf8_detail
+                    );
+                    Err(TunnelError::InternalConfigPathIntegrityCheckFailed)
+                }
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
     // Corruption tests (TEST MODE ONLY)
     // -------------------------------------------------------------------------
     // These tests construct invalid values DIRECTLY through private fields to
@@ -2611,7 +2926,7 @@ mod validated_config_types {
         clippy::indexing_slicing,
         clippy::arithmetic_side_effects
     )]
-    mod validated_config_types_tests {
+    mod validated_onfig_types_tests {
         use super::*;
 
         /// TEST FIXTURE ONLY: distinct non-zero salts. Never a default key.
@@ -2633,6 +2948,17 @@ mod validated_config_types {
             0x95A6_B7C8,
             0xD9EA_FB0C,
         ];
+
+        #[test]
+        fn ppt_get_config_path_str_detects_corrupt_first_byte_with_code_409() {
+            let mut corrupt =
+                ConfigFilePath::parse_absolute_config_path("/etc/tunnel.toml").unwrap();
+            corrupt.config_path_bytes[0] = b'e';
+            corrupt.config_path_bytes_complement[0] = !b'e'; // complement "consistent"
+            let error = corrupt.get_config_path_str().unwrap_err();
+            assert_eq!(error, TunnelError::InternalConfigPathIntegrityCheckFailed);
+            assert_eq!(error.code(), 409);
+        }
 
         /// TEST FIXTURE ONLY: a valid record for roster tests.
         fn build_valid_record_for_inner_tests() -> IdentityRecord {
@@ -2777,6 +3103,2846 @@ mod validated_config_types {
 
 // Bring the Part 2 types into the main module namespace for Parts 3-10.
 use validated_config_types::{
-    Endpoint, IdentityName, IdentityRecord, Ipv4Address, KeySet, PeerRoster, Port, SaltSet,
-    ValidationByte,
+    ConfigFilePath, Endpoint, IdentityName, IdentityRecord, Ipv4Address, KeySet, PeerRoster, Port,
+    SaltSet, ValidationByte,
 };
+
+// =============================================================================
+// PART 3: REPLAY FILTER AND TOML LINE SCANNER
+// =============================================================================
+
+// -----------------------------------------------------------------------------
+// PART 3a: REPLAY FILTER
+// -----------------------------------------------------------------------------
+
+/// Replay protection for the receiver (fail-fast steps 4 and 9).
+///
+/// Project context: UDP datagrams can be captured and re-sent by anyone on the
+/// path. Every packet carries a plaintext (timestamp, nonce) pair that is
+/// bound into its key schedule, so neither field can be altered without
+/// breaking decryption (LHF-7). The receiver:
+/// 1. rejects timestamps outside +/- `TIMESTAMP_WINDOW_SECONDS` (step 3,
+///    Part 7);
+/// 2. rejects a (timestamp, nonce) pair it has already ACCEPTED (step 4,
+///    here; a check only, with no insert);
+/// 3. records the pair only after the packet passed EVERY check (step 9,
+///    here; LHF-8).
+///
+/// Why record only after validation: if unauthenticated packets were recorded,
+/// an attacker could send `REPLAY_HISTORY_LEN` forged headers to flush the
+/// history and re-open replay of real packets (the v6 behavior).
+///
+/// Known limitation (documented, see module docs): the history is a fixed
+/// ring of `REPLAY_HISTORY_LEN` entries. If more than that many packets are
+/// accepted within one window, an evicted packet could be replayed while its
+/// timestamp is still in-window.
+/// Planning option: an "eviction watermark" (reject timestamps <= the newest
+/// evicted timestamp). It closes the gap, at the cost of rejecting legitimate
+/// out-of-order packets from the same second.
+///
+/// Inner module so the ring's fields are private (rule 5 enforced by the
+/// compiler).
+mod replay_protection {
+    use super::{REPLAY_HISTORY_LEN, TunnelError};
+
+    /// The plaintext header pair that identifies one packet for replay
+    /// purposes.
+    ///
+    /// A named struct (rather than `(u32, u32)`) so the two same-typed fields
+    /// cannot be silently swapped at a call site. Every bit pattern is a
+    /// valid identity, so there is nothing to recheck. Not secret: both
+    /// fields travel in plaintext.
+    #[cfg_attr(any(test, debug_assertions), derive(Debug))]
+    #[derive(Copy, Clone, PartialEq, Eq)]
+    pub(super) struct ReplayPacketIdentity {
+        /// Packet timestamp (Unix seconds, from bytes 4..=7).
+        identity_timestamp_seconds: u32,
+        /// Packet nonce (from bytes 0..=3).
+        identity_nonce_value: u32,
+    }
+
+    impl ReplayPacketIdentity {
+        /// Builds an identity from the two plaintext header fields. Cannot fail.
+        pub(super) fn from_plaintext_header_fields(
+            packet_timestamp_seconds: u32,
+            packet_nonce_value: u32,
+        ) -> ReplayPacketIdentity {
+            ReplayPacketIdentity {
+                identity_timestamp_seconds: packet_timestamp_seconds,
+                identity_nonce_value: packet_nonce_value,
+            }
+        }
+    }
+
+    /// Fixed-size (no-heap) ring of recently accepted packet identities.
+    ///
+    /// Owned by the receive loop only (single thread; no sharing, no locks).
+    /// Invariant: `replay_next_write_index < REPLAY_HISTORY_LEN`. Empty slots
+    /// are `None` (v6 pre-filled `(0, 0)`, which is a real identity value).
+    pub(super) struct ReplayFilter {
+        /// Ring slots; `None` = never written.
+        replay_history_entries: [Option<ReplayPacketIdentity>; REPLAY_HISTORY_LEN],
+        /// Index of the slot to overwrite next (oldest entry once full).
+        replay_next_write_index: usize,
+    }
+
+    impl ReplayFilter {
+        /// Creates an empty filter. Cannot fail. Also used for the Tier-3
+        /// reset after a 408 (Part 8).
+        pub(super) fn create_empty_replay_filter() -> ReplayFilter {
+            ReplayFilter {
+                replay_history_entries: [None; REPLAY_HISTORY_LEN],
+                replay_next_write_index: 0,
+            }
+        }
+
+        /// Rechecks the ring invariant (write index in range).
+        ///
+        /// # Errors
+        /// `InternalReplayFilterIntegrityCheckFailed` (408, internal invariant).
+        pub(super) fn recheck_replay_filter_integrity(&self) -> Result<(), TunnelError> {
+            let index_in_range: bool = self.replay_next_write_index < REPLAY_HISTORY_LEN;
+
+            // --- Check: write index in range (internal invariant) ---
+            #[cfg(all(debug_assertions, not(test)))]
+            debug_assert!(
+                index_in_range,
+                "PPT-{}: recheck_replay_filter_integrity: index {} >= {}",
+                TunnelError::InternalReplayFilterIntegrityCheckFailed.code(),
+                self.replay_next_write_index,
+                REPLAY_HISTORY_LEN
+            );
+            if !index_in_range {
+                #[cfg(debug_assertions)]
+                eprintln!(
+                    "PPT-{}: recheck_replay_filter_integrity: index {} >= {}",
+                    TunnelError::InternalReplayFilterIntegrityCheckFailed.code(),
+                    self.replay_next_write_index,
+                    REPLAY_HISTORY_LEN
+                );
+                return Err(TunnelError::InternalReplayFilterIntegrityCheckFailed);
+            }
+            Ok(())
+        }
+
+        /// Fail-fast step 4: CHECK ONLY (never inserts). Returns `Ok(())` if
+        /// the identity has not been accepted recently.
+        ///
+        /// Scans all `REPLAY_HISTORY_LEN` slots with no early exit. The loop
+        /// is firmly bounded, and its timing does not depend on where (or
+        /// whether) a match sits. Timing secrecy is not required here (the
+        /// fields are public), but a uniform scan is cheap and easy to reason
+        /// about.
+        ///
+        /// # Errors
+        /// - Propagates 408.
+        /// - `UdpReplayDetected` (12, input validation): silent drop by caller.
+        pub(super) fn check_packet_identity_not_replayed(
+            &self,
+            candidate_packet_identity: ReplayPacketIdentity,
+        ) -> Result<(), TunnelError> {
+            self.recheck_replay_filter_integrity()?;
+
+            let mut candidate_already_accepted: bool = false;
+            for history_entry in self.replay_history_entries.iter() {
+                candidate_already_accepted |= *history_entry == Some(candidate_packet_identity);
+            }
+
+            // --- Check: identity not previously accepted ---
+            if candidate_already_accepted {
+                #[cfg(debug_assertions)]
+                eprintln!(
+                    "PPT-{}: check_packet_identity_not_replayed: replay of {:?}",
+                    TunnelError::UdpReplayDetected.code(),
+                    candidate_packet_identity
+                );
+                return Err(TunnelError::UdpReplayDetected);
+            }
+            Ok(())
+        }
+
+        /// Fail-fast step 9: RECORD an identity, ONLY after the packet passed
+        /// every check (checksum, window, replay check, validation byte,
+        /// ASCII, padding). Overwrites the oldest entry once full.
+        ///
+        /// Caller contract: `check_packet_identity_not_replayed` was called
+        /// for this identity first, in the same pipeline run.
+        ///
+        /// # Errors
+        /// `InternalReplayFilterIntegrityCheckFailed` (408).
+        pub(super) fn record_accepted_packet_identity(
+            &mut self,
+            accepted_packet_identity: ReplayPacketIdentity,
+        ) -> Result<(), TunnelError> {
+            self.recheck_replay_filter_integrity()?;
+
+            let write_slot: &mut Option<ReplayPacketIdentity> = match self
+                .replay_history_entries
+                .get_mut(self.replay_next_write_index)
+            {
+                Some(slot) => slot,
+                None => {
+                    #[cfg(all(debug_assertions, not(test)))]
+                    debug_assert!(
+                        false,
+                        "PPT-{}: record_accepted_packet_identity: slot {} missing",
+                        TunnelError::InternalReplayFilterIntegrityCheckFailed.code(),
+                        self.replay_next_write_index
+                    );
+                    #[cfg(debug_assertions)]
+                    eprintln!(
+                        "PPT-{}: record_accepted_packet_identity: slot {} missing",
+                        TunnelError::InternalReplayFilterIntegrityCheckFailed.code(),
+                        self.replay_next_write_index
+                    );
+                    return Err(TunnelError::InternalReplayFilterIntegrityCheckFailed);
+                }
+            };
+            *write_slot = Some(accepted_packet_identity);
+
+            let incremented_write_index: usize = match self.replay_next_write_index.checked_add(1) {
+                Some(next_index) => next_index,
+                None => {
+                    #[cfg(all(debug_assertions, not(test)))]
+                    debug_assert!(
+                        false,
+                        "PPT-{}: record_accepted_packet_identity: index overflow",
+                        TunnelError::InternalReplayFilterIntegrityCheckFailed.code()
+                    );
+                    #[cfg(debug_assertions)]
+                    eprintln!(
+                        "PPT-{}: record_accepted_packet_identity: index overflow",
+                        TunnelError::InternalReplayFilterIntegrityCheckFailed.code()
+                    );
+                    return Err(TunnelError::InternalReplayFilterIntegrityCheckFailed);
+                }
+            };
+            // Wrap without `%` (no division; panic-free by construction).
+            self.replay_next_write_index = if incremented_write_index >= REPLAY_HISTORY_LEN {
+                0
+            } else {
+                incremented_write_index
+            };
+            Ok(())
+        }
+    }
+
+    /// Corruption tests (TEST MODE ONLY). They live here to reach private
+    /// fields.
+    #[cfg(test)]
+    #[allow(
+        clippy::unwrap_used,
+        clippy::indexing_slicing,
+        clippy::arithmetic_side_effects
+    )]
+    mod replay_protection_tests {
+        use super::*;
+
+        #[test]
+        fn ppt_check_packet_identity_not_replayed_detects_corrupt_index_with_code_408() {
+            let mut corrupt = ReplayFilter::create_empty_replay_filter();
+            corrupt.replay_next_write_index = REPLAY_HISTORY_LEN;
+            let identity = ReplayPacketIdentity::from_plaintext_header_fields(1, 2);
+            let error = corrupt
+                .check_packet_identity_not_replayed(identity)
+                .unwrap_err();
+            assert_eq!(error, TunnelError::InternalReplayFilterIntegrityCheckFailed);
+            assert_eq!(error.code(), 408);
+            let error = corrupt
+                .record_accepted_packet_identity(identity)
+                .unwrap_err();
+            assert_eq!(error, TunnelError::InternalReplayFilterIntegrityCheckFailed);
+        }
+    }
+}
+
+use replay_protection::{ReplayFilter, ReplayPacketIdentity};
+
+// -----------------------------------------------------------------------------
+// PART 3b: TOML LINE SCANNER (zero-heap, single-key lookup)
+// -----------------------------------------------------------------------------
+
+/// Minimal zero-heap scanner for the tunnel's shared config file.
+///
+/// Project context: the config is a FLAT subset of TOML, one `key = value`
+/// per line. Keys are built from validated identity names (Part 4), e.g.
+/// `alice_port`. Each lookup opens the file and streams it in
+/// `TOML_SCANNER_READ_CHUNK_BYTES` stack chunks until the key's line is
+/// found. Nothing is loaded into heap memory, and the file is never held
+/// whole.
+///
+/// Supported (by design, nothing more):
+/// - `key = value` and `key = "value"`; spaces/tabs around `=` and before
+///   the key.
+/// - Full-line `#` comments, and trailing `# comments` after a value.
+/// - LF and CRLF line endings. The last line may lack a final newline.
+///
+/// Not supported (documented limits, not bugs):
+/// - Escape sequences in quotes (`\"`), multi-line strings, arrays,
+///   inline tables.
+/// - `[section]` headers: they never match a key, and keys are looked up
+///   file-wide, so the namespace is flat.
+/// - Duplicate keys: the FIRST occurrence wins, and later duplicates are not
+///   detected (detecting them would require scanning to EOF on every
+///   lookup). Planning item.
+/// - CR-only (classic Mac) line endings.
+/// - Keys match case-sensitively and exactly. A longer key with the same
+///   prefix (`alice_salt_10` vs `alice_salt_1`) never matches, because the
+///   byte after a full match must be whitespace or '='.
+///
+/// Strictness (v7-lite):
+/// - Only whitespace or a `# comment` may follow a value (140).
+/// - Quoted values may not contain line breaks (139).
+///
+/// Inner module so `ScannedTomlValue` fields are private (rule 5).
+mod toml_line_scanner {
+    use super::{
+        ConfigFilePath, TOML_SCANNER_MAX_BYTES_SCANNED, TOML_SCANNER_MAX_LOOP_ITERATIONS,
+        TOML_SCANNER_READ_CHUNK_BYTES, TunnelError,
+    };
+    use std::fs::File;
+    use std::io::{ErrorKind, Read};
+
+    /// Per-byte state of the line scanner. State persists across read
+    /// chunks, so keys and values may straddle chunk boundaries.
+    ///
+    /// v6 mapping: `AtLineStart` merges the v6 `AtLineStart` and
+    /// `SkippingLeadingWhitespace` states, and `SkippingToEndOfLine` merges
+    /// the v6 `SkippingToEndOfLine` and `InCommentToEndOfLine` states. In
+    /// both pairs the v6 behavior was identical. `AfterValue` is new (strict
+    /// end-of-line checking).
+    #[cfg_attr(any(test, debug_assertions), derive(Debug))]
+    #[derive(Copy, Clone, PartialEq, Eq)]
+    enum TomlLineScanState {
+        /// Start of a line, or inside leading whitespace / blank lines.
+        AtLineStart,
+        /// The first `matched_key_byte_count` key bytes matched on this line.
+        MatchingKey {
+            /// Number of key bytes matched so far (1..key length).
+            matched_key_byte_count: usize,
+        },
+        /// Full key matched; expecting optional whitespace then '='.
+        AwaitingEquals,
+        /// After '='; expecting optional whitespace then the value.
+        AwaitingValueStart,
+        /// Copying a bare value; ends at whitespace, '#', CR, LF, or EOF.
+        CopyingUnquotedValue,
+        /// Copying a quoted value; ends at '"'. A line break here is an error.
+        CopyingQuotedValue,
+        /// Value finished; only whitespace or a comment may follow.
+        AfterValue,
+        /// Ignoring the rest of a non-matching or comment line.
+        SkippingToEndOfLine,
+    }
+
+    /// The raw bytes of one scanned value, in a fixed stack buffer.
+    ///
+    /// May hold key material (salt text), so: no Debug, no Clone, no
+    /// PartialEq. Invariant: `scanned_value_len <= VALUE_BUFFER_BYTES` and
+    /// the tail is zero.
+    pub(super) struct ScannedTomlValue<const VALUE_BUFFER_BYTES: usize> {
+        /// Value bytes; the first `scanned_value_len` are the value.
+        scanned_value_bytes: [u8; VALUE_BUFFER_BYTES],
+        /// Value length in bytes (0 = empty value, e.g. `key =`).
+        scanned_value_len: usize,
+    }
+
+    impl<const VALUE_BUFFER_BYTES: usize> ScannedTomlValue<VALUE_BUFFER_BYTES> {
+        /// Returns the value bytes after an integrity recheck. No heap: this
+        /// borrows the internal buffer. Callers convert or parse (Part 4).
+        ///
+        /// # Errors
+        /// `TomlScannedValueLengthCorrupt` (138, internal invariant).
+        pub(super) fn get_scanned_value_bytes(&self) -> Result<&[u8], TunnelError> {
+            let length_in_bounds: bool = self.scanned_value_len <= VALUE_BUFFER_BYTES;
+            let tail_is_zero: bool = self
+                .scanned_value_bytes
+                .iter()
+                .skip(self.scanned_value_len)
+                .all(|tail_byte| *tail_byte == 0);
+            let value_is_intact: bool = length_in_bounds && tail_is_zero;
+
+            // --- Check: stored value intact (internal invariant; value bytes never printed) ---
+            #[cfg(all(debug_assertions, not(test)))]
+            debug_assert!(
+                value_is_intact,
+                "PPT-{}: get_scanned_value_bytes: len_ok={} tail_zero={}",
+                TunnelError::TomlScannedValueLengthCorrupt.code(),
+                length_in_bounds,
+                tail_is_zero
+            );
+            if !value_is_intact {
+                #[cfg(debug_assertions)]
+                eprintln!(
+                    "PPT-{}: get_scanned_value_bytes: len_ok={} tail_zero={}",
+                    TunnelError::TomlScannedValueLengthCorrupt.code(),
+                    length_in_bounds,
+                    tail_is_zero
+                );
+                return Err(TunnelError::TomlScannedValueLengthCorrupt);
+            }
+
+            match self.scanned_value_bytes.get(..self.scanned_value_len) {
+                Some(value_bytes) => Ok(value_bytes),
+                None => {
+                    #[cfg(all(debug_assertions, not(test)))]
+                    debug_assert!(
+                        false,
+                        "PPT-{}: get_scanned_value_bytes: slice out of bounds",
+                        TunnelError::TomlScannedValueLengthCorrupt.code()
+                    );
+                    #[cfg(debug_assertions)]
+                    eprintln!(
+                        "PPT-{}: get_scanned_value_bytes: slice out of bounds",
+                        TunnelError::TomlScannedValueLengthCorrupt.code()
+                    );
+                    Err(TunnelError::TomlScannedValueLengthCorrupt)
+                }
+            }
+        }
+    }
+
+    /// Finds `target_field_key` in the config file and returns its
+    /// single-line value (quotes removed, comments and whitespace excluded).
+    ///
+    /// Intentionally ONE flat function. The state machine, the chunked read
+    /// loop, and the single byte-store site are kept together so the whole
+    /// byte path (bounds, budget, termination) can be audited in one place
+    /// and optimized as one unit.
+    ///
+    /// Bounds:
+    /// - At most `TOML_SCANNER_MAX_BYTES_SCANNED` bytes processed.
+    /// - At most `TOML_SCANNER_MAX_LOOP_ITERATIONS` read calls (each read
+    ///   returns at least 1 byte, EOF, or Interrupted).
+    /// - The value is limited to `OUTPUT_BUFFER_BYTES` (a caller const per
+    ///   field type).
+    ///
+    /// Recovery: `Interrupted` reads are retried (Tier 1) within the
+    /// iteration budget. All other failures are returned (startup is Tier 3
+    /// at the boundary).
+    ///
+    /// # Errors
+    /// - 131 / 130 (internal invariants): zero-size buffer or empty key.
+    /// - 409 (propagated): config path recheck.
+    /// - 132 (OS): open failed; 133 (OS): read failed.
+    /// - 134 (IV): key not found; 135 (IV): value exceeds buffer.
+    /// - 136 (IV): quoted value unterminated at EOF.
+    /// - 139 (IV): line break in quoted value; 140 (IV): text after value.
+    /// - 137 (IV): byte/iteration budget exhausted.
+    /// - 141 / 142 (internal invariants).
+    pub(super) fn read_single_line_string_field_from_toml_no_heap<
+        const OUTPUT_BUFFER_BYTES: usize,
+    >(
+        config_file_path: &ConfigFilePath,
+        target_field_key: &str,
+    ) -> Result<ScannedTomlValue<OUTPUT_BUFFER_BYTES>, TunnelError> {
+        // --- Check: non-zero output buffer (internal invariant: callers use named consts) ---
+        #[cfg(all(debug_assertions, not(test)))]
+        debug_assert!(
+            OUTPUT_BUFFER_BYTES > 0,
+            "PPT-{}: read_single_line_string_field_from_toml_no_heap: zero buffer",
+            TunnelError::TomlOutputBufferZeroSized.code()
+        );
+        if OUTPUT_BUFFER_BYTES == 0 {
+            #[cfg(debug_assertions)]
+            eprintln!(
+                "PPT-{}: read_single_line_string_field_from_toml_no_heap: zero buffer",
+                TunnelError::TomlOutputBufferZeroSized.code()
+            );
+            return Err(TunnelError::TomlOutputBufferZeroSized);
+        }
+
+        let target_key_bytes: &[u8] = target_field_key.as_bytes();
+
+        // --- Check: non-empty key (internal invariant: keys built from validated names) ---
+        #[cfg(all(debug_assertions, not(test)))]
+        debug_assert!(
+            !target_key_bytes.is_empty(),
+            "PPT-{}: read_single_line_string_field_from_toml_no_heap: empty key",
+            TunnelError::TomlEmptyKey.code()
+        );
+        if target_key_bytes.is_empty() {
+            #[cfg(debug_assertions)]
+            eprintln!(
+                "PPT-{}: read_single_line_string_field_from_toml_no_heap: empty key",
+                TunnelError::TomlEmptyKey.code()
+            );
+            return Err(TunnelError::TomlEmptyKey);
+        }
+
+        let config_path_str: &str = config_file_path.get_config_path_str()?;
+
+        // Match-A-Function-Call (OS case: missing file / permissions are expected).
+        // The io::Error is dropped here; only its kind is shown, in debug.
+        let mut config_file_handle: File = match File::open(config_path_str) {
+            Ok(file_handle) => file_handle,
+            Err(_open_detail) => {
+                #[cfg(debug_assertions)]
+                eprintln!(
+                    "PPT-{}: read_single_line_string_field_from_toml_no_heap: open failed: {:?}",
+                    TunnelError::TomlFileOpenFailed.code(),
+                    _open_detail.kind()
+                );
+                return Err(TunnelError::TomlFileOpenFailed);
+            }
+        };
+
+        let mut read_chunk_buffer: [u8; TOML_SCANNER_READ_CHUNK_BYTES] =
+            [0u8; TOML_SCANNER_READ_CHUNK_BYTES];
+        let mut output_value_buffer: [u8; OUTPUT_BUFFER_BYTES] = [0u8; OUTPUT_BUFFER_BYTES];
+        let mut output_write_cursor: usize = 0;
+        let mut scan_state: TomlLineScanState = TomlLineScanState::AtLineStart;
+        let mut total_bytes_scanned: u64 = 0;
+
+        // Bounded outer loop: one iteration per read call.
+        for _read_iteration in 0..TOML_SCANNER_MAX_LOOP_ITERATIONS {
+            let bytes_read: usize = match config_file_handle.read(&mut read_chunk_buffer) {
+                Ok(count) => count,
+                Err(read_error) => {
+                    // Tier-1 micro-retry: EINTR is transient; the budget bounds retries.
+                    if read_error.kind() == ErrorKind::Interrupted {
+                        continue;
+                    }
+                    #[cfg(debug_assertions)]
+                    eprintln!(
+                        "PPT-{}: read_single_line_string_field_from_toml_no_heap: read failed: {:?}",
+                        TunnelError::TomlFileReadFailed.code(),
+                        read_error.kind()
+                    );
+                    return Err(TunnelError::TomlFileReadFailed);
+                }
+            };
+
+            // ----- End of file: decide by state (exhaustive, no wildcard) -----
+            if bytes_read == 0 {
+                return match scan_state {
+                    // Bare value on the last line without a trailing newline: complete.
+                    TomlLineScanState::CopyingUnquotedValue
+                    | TomlLineScanState::AfterValue
+                    | TomlLineScanState::AwaitingValueStart => Ok(ScannedTomlValue {
+                        scanned_value_bytes: output_value_buffer,
+                        scanned_value_len: output_write_cursor,
+                    }),
+                    TomlLineScanState::CopyingQuotedValue => {
+                        #[cfg(debug_assertions)]
+                        eprintln!(
+                            "PPT-{}: read_single_line_string_field_from_toml_no_heap: unterminated quote for {:?}",
+                            TunnelError::TomlValueUnterminatedAtEof.code(),
+                            target_field_key
+                        );
+                        Err(TunnelError::TomlValueUnterminatedAtEof)
+                    }
+                    TomlLineScanState::AtLineStart
+                    | TomlLineScanState::MatchingKey { .. }
+                    | TomlLineScanState::AwaitingEquals
+                    | TomlLineScanState::SkippingToEndOfLine => {
+                        #[cfg(debug_assertions)]
+                        eprintln!(
+                            "PPT-{}: read_single_line_string_field_from_toml_no_heap: key {:?} not found",
+                            TunnelError::TomlFieldNotFound.code(),
+                            target_field_key
+                        );
+                        Err(TunnelError::TomlFieldNotFound)
+                    }
+                };
+            }
+
+            // ----- Byte budget (checked BEFORE processing this chunk) -----
+            let bytes_read_as_u64: u64 = match u64::try_from(bytes_read) {
+                Ok(count) => count,
+                Err(_conversion_detail) => {
+                    #[cfg(debug_assertions)]
+                    eprintln!(
+                        "PPT-{}: read_single_line_string_field_from_toml_no_heap: count conversion: {}",
+                        TunnelError::TomlSafetyBudgetExhausted.code(),
+                        _conversion_detail
+                    );
+                    return Err(TunnelError::TomlSafetyBudgetExhausted);
+                }
+            };
+            total_bytes_scanned = match total_bytes_scanned.checked_add(bytes_read_as_u64) {
+                Some(total) => total,
+                None => {
+                    #[cfg(debug_assertions)]
+                    eprintln!(
+                        "PPT-{}: read_single_line_string_field_from_toml_no_heap: byte total overflow",
+                        TunnelError::TomlSafetyBudgetExhausted.code()
+                    );
+                    return Err(TunnelError::TomlSafetyBudgetExhausted);
+                }
+            };
+            if total_bytes_scanned > TOML_SCANNER_MAX_BYTES_SCANNED {
+                #[cfg(debug_assertions)]
+                eprintln!(
+                    "PPT-{}: read_single_line_string_field_from_toml_no_heap: budget {} exceeded",
+                    TunnelError::TomlSafetyBudgetExhausted.code(),
+                    TOML_SCANNER_MAX_BYTES_SCANNED
+                );
+                return Err(TunnelError::TomlSafetyBudgetExhausted);
+            }
+
+            // --- Check: read count within chunk (internal invariant: std Read contract) ---
+            let chunk_bytes: &[u8] = match read_chunk_buffer.get(..bytes_read) {
+                Some(valid_bytes) => valid_bytes,
+                None => {
+                    #[cfg(all(debug_assertions, not(test)))]
+                    debug_assert!(
+                        false,
+                        "PPT-{}: read_single_line_string_field_from_toml_no_heap: read {} > chunk",
+                        TunnelError::TomlReadCountExceedsChunk.code(),
+                        bytes_read
+                    );
+                    #[cfg(debug_assertions)]
+                    eprintln!(
+                        "PPT-{}: read_single_line_string_field_from_toml_no_heap: read {} > chunk",
+                        TunnelError::TomlReadCountExceedsChunk.code(),
+                        bytes_read
+                    );
+                    return Err(TunnelError::TomlReadCountExceedsChunk);
+                }
+            };
+
+            // ----- Per-byte state machine (bounded by chunk length) -----
+            for &current_byte in chunk_bytes.iter() {
+                // Set by the value-copying states; the ONE store site is below.
+                let mut store_current_byte: bool = false;
+
+                match scan_state {
+                    TomlLineScanState::AtLineStart => match current_byte {
+                        b' ' | b'\t' | b'\r' | b'\n' => {}
+                        b'#' => scan_state = TomlLineScanState::SkippingToEndOfLine,
+                        first_line_byte => {
+                            if target_key_bytes.first() == Some(&first_line_byte) {
+                                scan_state = if target_key_bytes.len() == 1 {
+                                    TomlLineScanState::AwaitingEquals
+                                } else {
+                                    TomlLineScanState::MatchingKey {
+                                        matched_key_byte_count: 1,
+                                    }
+                                };
+                            } else {
+                                scan_state = TomlLineScanState::SkippingToEndOfLine;
+                            }
+                        }
+                    },
+
+                    TomlLineScanState::MatchingKey {
+                        matched_key_byte_count,
+                    } => match target_key_bytes.get(matched_key_byte_count) {
+                        Some(&expected_key_byte) if current_byte == expected_key_byte => {
+                            let next_matched_key_byte_count: usize = match matched_key_byte_count
+                                .checked_add(1)
+                            {
+                                Some(next_count) => next_count,
+                                None => {
+                                    #[cfg(all(debug_assertions, not(test)))]
+                                    debug_assert!(
+                                        false,
+                                        "PPT-{}: read_single_line_string_field_from_toml_no_heap: key counter overflow",
+                                        TunnelError::TomlScannerCounterOverflow.code()
+                                    );
+                                    #[cfg(debug_assertions)]
+                                    eprintln!(
+                                        "PPT-{}: read_single_line_string_field_from_toml_no_heap: key counter overflow",
+                                        TunnelError::TomlScannerCounterOverflow.code()
+                                    );
+                                    return Err(TunnelError::TomlScannerCounterOverflow);
+                                }
+                            };
+                            scan_state = if next_matched_key_byte_count == target_key_bytes.len() {
+                                TomlLineScanState::AwaitingEquals
+                            } else {
+                                TomlLineScanState::MatchingKey {
+                                    matched_key_byte_count: next_matched_key_byte_count,
+                                }
+                            };
+                        }
+                        _ => {
+                            scan_state = if current_byte == b'\n' {
+                                TomlLineScanState::AtLineStart
+                            } else {
+                                TomlLineScanState::SkippingToEndOfLine
+                            };
+                        }
+                    },
+
+                    TomlLineScanState::AwaitingEquals => match current_byte {
+                        b' ' | b'\t' => {}
+                        b'=' => scan_state = TomlLineScanState::AwaitingValueStart,
+                        b'\n' => scan_state = TomlLineScanState::AtLineStart,
+                        // Longer key with same prefix (e.g. "_salt_10" vs "_salt_1"), or junk.
+                        _ => scan_state = TomlLineScanState::SkippingToEndOfLine,
+                    },
+
+                    TomlLineScanState::AwaitingValueStart => match current_byte {
+                        b' ' | b'\t' => {}
+                        b'"' => scan_state = TomlLineScanState::CopyingQuotedValue,
+                        // `key =` with nothing after: empty value (caller's parser rejects it).
+                        b'\n' | b'\r' | b'#' => {
+                            return Ok(ScannedTomlValue {
+                                scanned_value_bytes: output_value_buffer,
+                                scanned_value_len: output_write_cursor,
+                            });
+                        }
+                        _ => {
+                            store_current_byte = true;
+                            scan_state = TomlLineScanState::CopyingUnquotedValue;
+                        }
+                    },
+
+                    TomlLineScanState::CopyingUnquotedValue => match current_byte {
+                        b'\n' | b'\r' | b'#' => {
+                            return Ok(ScannedTomlValue {
+                                scanned_value_bytes: output_value_buffer,
+                                scanned_value_len: output_write_cursor,
+                            });
+                        }
+                        b' ' | b'\t' => scan_state = TomlLineScanState::AfterValue,
+                        _ => store_current_byte = true,
+                    },
+
+                    TomlLineScanState::CopyingQuotedValue => match current_byte {
+                        b'"' => scan_state = TomlLineScanState::AfterValue,
+                        b'\n' | b'\r' => {
+                            #[cfg(debug_assertions)]
+                            eprintln!(
+                                "PPT-{}: read_single_line_string_field_from_toml_no_heap: line break in quoted value for {:?}",
+                                TunnelError::TomlQuotedValueContainsLineBreak.code(),
+                                target_field_key
+                            );
+                            return Err(TunnelError::TomlQuotedValueContainsLineBreak);
+                        }
+                        _ => store_current_byte = true,
+                    },
+
+                    TomlLineScanState::AfterValue => match current_byte {
+                        b' ' | b'\t' => {}
+                        b'\n' | b'\r' | b'#' => {
+                            return Ok(ScannedTomlValue {
+                                scanned_value_bytes: output_value_buffer,
+                                scanned_value_len: output_write_cursor,
+                            });
+                        }
+                        _ => {
+                            #[cfg(debug_assertions)]
+                            eprintln!(
+                                "PPT-{}: read_single_line_string_field_from_toml_no_heap: text after value for {:?}",
+                                TunnelError::TomlUnexpectedTextAfterValue.code(),
+                                target_field_key
+                            );
+                            return Err(TunnelError::TomlUnexpectedTextAfterValue);
+                        }
+                    },
+
+                    TomlLineScanState::SkippingToEndOfLine => {
+                        if current_byte == b'\n' {
+                            scan_state = TomlLineScanState::AtLineStart;
+                        }
+                    }
+                }
+
+                // ----- The single store site for value bytes -----
+                if store_current_byte {
+                    match output_value_buffer.get_mut(output_write_cursor) {
+                        Some(output_slot) => *output_slot = current_byte,
+                        None => {
+                            #[cfg(debug_assertions)]
+                            eprintln!(
+                                "PPT-{}: read_single_line_string_field_from_toml_no_heap: value for {:?} exceeds {} bytes",
+                                TunnelError::TomlValueExceedsOutputBuffer.code(),
+                                target_field_key,
+                                OUTPUT_BUFFER_BYTES
+                            );
+                            return Err(TunnelError::TomlValueExceedsOutputBuffer);
+                        }
+                    }
+                    output_write_cursor = match output_write_cursor.checked_add(1) {
+                        Some(next_cursor) => next_cursor,
+                        None => {
+                            #[cfg(debug_assertions)]
+                            eprintln!(
+                                "PPT-{}: read_single_line_string_field_from_toml_no_heap: cursor overflow",
+                                TunnelError::TomlValueExceedsOutputBuffer.code()
+                            );
+                            return Err(TunnelError::TomlValueExceedsOutputBuffer);
+                        }
+                    };
+                }
+            }
+        }
+
+        // Outer loop exhausted without EOF or result (e.g. endless Interrupted reads).
+        #[cfg(debug_assertions)]
+        eprintln!(
+            "PPT-{}: read_single_line_string_field_from_toml_no_heap: iteration budget exhausted",
+            TunnelError::TomlSafetyBudgetExhausted.code()
+        );
+        Err(TunnelError::TomlSafetyBudgetExhausted)
+    }
+
+    /// Corruption test (TEST MODE ONLY). It lives here to reach private
+    /// fields.
+    #[cfg(test)]
+    #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+    mod toml_line_scanner_tests {
+        use super::*;
+
+        #[test]
+        fn ppt_get_scanned_value_bytes_detects_corrupt_len_with_code_138() {
+            let corrupt: ScannedTomlValue<8> = ScannedTomlValue {
+                scanned_value_bytes: [0u8; 8],
+                scanned_value_len: 9,
+            };
+            let error = corrupt.get_scanned_value_bytes().unwrap_err();
+            assert_eq!(error, TunnelError::TomlScannedValueLengthCorrupt);
+            assert_eq!(error.code(), 138);
+        }
+
+        #[test]
+        fn ppt_get_scanned_value_bytes_detects_nonzero_tail_with_code_138() {
+            let mut value_bytes = [0u8; 8];
+            value_bytes[5] = b'x';
+            let corrupt: ScannedTomlValue<8> = ScannedTomlValue {
+                scanned_value_bytes: value_bytes,
+                scanned_value_len: 2,
+            };
+            let error = corrupt.get_scanned_value_bytes().unwrap_err();
+            assert_eq!(error, TunnelError::TomlScannedValueLengthCorrupt);
+        }
+    }
+}
+
+use toml_line_scanner::{ScannedTomlValue, read_single_line_string_field_from_toml_no_heap};
+
+// =============================================================================
+// PART 4: CONFIGURATION LOADING
+// =============================================================================
+//
+// Turns the shared TOML config into validated `IdentityRecord`s (Part 2).
+//
+// Data flow for one identity (e.g. `alice`):
+//   IdentityName --build_identity_toml_key--> "alice_port"
+//     --read_single_line_string_field_from_toml_no_heap (Part 3b)--> raw bytes
+//     --Part 2 constructor / parse_config_u32_value_bytes--> typed value
+//   repeated for 19 fields (ip4, port, salt_1..=salt_16, val) --> IdentityRecord
+//
+// Each field is a separate file scan: 19 opens per identity, roughly 95 for a
+// self + 4 peers roster. This is a startup-only cost. In exchange the scanner
+// stays zero-heap and single-purpose. (Planning: one-pass multi-key scan.)
+//
+// Error policy: every failure keeps its ROOT-CAUSE code (a bad IPv4 octet
+// stays 113, a missing key stays 134, a bad salt digit stays 110). Part 4
+// adds no new codes; it uses 103, 104, and 107-111.
+//
+// Key-material rule: salt and validation-byte TEXT is never printed, not even
+// in debug builds. Debug lines may name the KEY (`alice_salt_7`), never the
+// value.
+
+// Compile-time checks specific to Part 4 (build errors, never runtime panics).
+const _: () = {
+    // "salt_" plus at most 2 digits fits the salt-suffix buffer.
+    assert!(TOML_SALT_SUFFIX_PREFIX.len() + 2 <= SALT_SUFFIX_MAX_BYTES);
+    // Fixed suffixes respect the same suffix bound.
+    assert!(TOML_FIELD_SUFFIX_IPV4.len() <= SALT_SUFFIX_MAX_BYTES);
+    assert!(TOML_FIELD_SUFFIX_PORT.len() <= SALT_SUFFIX_MAX_BYTES);
+    assert!(TOML_FIELD_SUFFIX_VALIDATION_BYTE.len() <= SALT_SUFFIX_MAX_BYTES);
+    // Longest possible key (max name + separator + max suffix) fits the key
+    // buffer. This is what makes code 108 an internal invariant.
+    assert!(
+        IDENTITY_NAME_MAX_BYTES + TOML_KEY_SEPARATOR.len() + SALT_SUFFIX_MAX_BYTES
+            <= TOML_KEY_MAX_BYTES
+    );
+    assert!(TOML_KEY_SEPARATOR.len() == 1);
+    assert!(SALT_SUFFIX_DECIMAL_BASE == 10);
+    // A default path needs at least "/" + file name.
+    assert!(CONFIG_PATH_SEPARATOR.len() + CONFIG_FILE_NAME.len() < CONFIG_PATH_MAX_BYTES);
+};
+
+/// Copies `source_bytes` into `destination_buffer` at `write_cursor` and
+/// returns the new cursor (one past the last byte written).
+///
+/// Project context: this is the zero-heap "string builder" used by Part 4 to
+/// assemble TOML keys (`alice_salt_16`) and the default config path
+/// (`<exe dir>/tunnel.toml`) in fixed stack buffers.
+///
+/// All-or-nothing: either every source byte fits and is copied, or nothing
+/// is written and `overflow_error` is returned. Never truncates. The caller
+/// chooses `overflow_error`, so the code describes overflow in the caller's
+/// context (108 for keys, 104 for the default path).
+///
+/// # Errors
+/// `overflow_error` (caller-chosen) if the bytes do not fit.
+fn append_bytes_to_stack_buffer(
+    destination_buffer: &mut [u8],
+    write_cursor: usize,
+    source_bytes: &[u8],
+    overflow_error: TunnelError,
+) -> Result<usize, TunnelError> {
+    let end_cursor: usize = match write_cursor.checked_add(source_bytes.len()) {
+        Some(end) => end,
+        None => {
+            #[cfg(debug_assertions)]
+            eprintln!(
+                "PPT-{}: append_bytes_to_stack_buffer: cursor overflow",
+                overflow_error.code()
+            );
+            return Err(overflow_error);
+        }
+    };
+
+    // --- Check: the whole source fits (range checked BEFORE any write) ---
+    let destination_window: &mut [u8] = match destination_buffer.get_mut(write_cursor..end_cursor) {
+        Some(window) => window,
+        None => {
+            #[cfg(debug_assertions)]
+            eprintln!(
+                "PPT-{}: append_bytes_to_stack_buffer: {} bytes at {} exceed buffer {}",
+                overflow_error.code(),
+                source_bytes.len(),
+                write_cursor,
+                destination_buffer.len()
+            );
+            return Err(overflow_error);
+        }
+    };
+
+    // Window length == source length by construction; zip is panic-free regardless.
+    for (destination_byte, source_byte) in destination_window.iter_mut().zip(source_bytes.iter()) {
+        *destination_byte = *source_byte;
+    }
+    Ok(end_cursor)
+}
+
+/// Typed TOML key construction (Part 4).
+///
+/// Inner module so that `BuiltTomlKey` fields are private (rule 5): a key can
+/// only come from `build_identity_toml_key`, which accepts a validated
+/// `IdentityName` and a typed field selector. This means no free-form
+/// suffix strings ever reach the scanner.
+mod identity_toml_keys {
+    use super::{
+        DECIMAL_DIGIT_ASCII, IdentityName, SALT_SUFFIX_DECIMAL_BASE, SALT_SUFFIX_MAX_BYTES,
+        SALT_TOML_INDEX_FIRST, SALT_TOML_INDEX_LAST, TOML_FIELD_SUFFIX_IPV4,
+        TOML_FIELD_SUFFIX_PORT, TOML_FIELD_SUFFIX_VALIDATION_BYTE, TOML_KEY_MAX_BYTES,
+        TOML_KEY_SEPARATOR, TOML_SALT_SUFFIX_PREFIX, TunnelError, append_bytes_to_stack_buffer,
+    };
+
+    /// Which per-identity config field a key refers to.
+    ///
+    /// Project context: these are the only field kinds in the shared config
+    /// (see module docs, "Configuration File"). Using an enum instead of
+    /// suffix strings makes a misspelled suffix a compile error.
+    #[cfg_attr(any(test, debug_assertions), derive(Debug))]
+    #[derive(Copy, Clone, PartialEq, Eq)]
+    pub(super) enum IdentityTomlField {
+        /// `{name}_ip4`
+        Ipv4AddressField,
+        /// `{name}_port`
+        PortField,
+        /// `{name}_salt_{index}`
+        SaltField {
+            /// 1-based TOML salt index, `SALT_TOML_INDEX_FIRST..=SALT_TOML_INDEX_LAST`.
+            /// Range-checked at build time (code 107).
+            salt_toml_index: usize,
+        },
+        /// `{name}_val`
+        ValidationByteField,
+    }
+
+    /// A fully built TOML key (e.g. `alice_salt_16`) in a fixed stack buffer.
+    ///
+    /// Not secret (key NAMES are public config structure). Invariant:
+    /// `1 <= toml_key_len <= TOML_KEY_MAX_BYTES`, and bytes `[toml_key_len..]`
+    /// are zero. The bytes are ASCII by construction (validated name, '_',
+    /// ASCII suffix).
+    #[cfg_attr(any(test, debug_assertions), derive(Debug))]
+    pub(super) struct BuiltTomlKey {
+        /// Key bytes; the first `toml_key_len` are the key, the rest 0.
+        toml_key_bytes: [u8; TOML_KEY_MAX_BYTES],
+        /// Key length in bytes.
+        toml_key_len: usize,
+    }
+
+    impl BuiltTomlKey {
+        /// Returns the key as `&str` after a length/tail recheck. No heap.
+        ///
+        /// # Errors
+        /// `ConfigTomlKeyTooLong` (108, internal invariant).
+        pub(super) fn get_toml_key_str(&self) -> Result<&str, TunnelError> {
+            let length_in_bounds: bool =
+                self.toml_key_len >= 1 && self.toml_key_len <= TOML_KEY_MAX_BYTES;
+            let tail_is_zero: bool = self
+                .toml_key_bytes
+                .iter()
+                .skip(self.toml_key_len)
+                .all(|tail_byte| *tail_byte == 0);
+            let key_is_intact: bool = length_in_bounds && tail_is_zero;
+
+            // --- Check: stored key intact (internal invariant) ---
+            #[cfg(all(debug_assertions, not(test)))]
+            debug_assert!(
+                key_is_intact,
+                "PPT-{}: get_toml_key_str: len_ok={} tail_zero={}",
+                TunnelError::ConfigTomlKeyTooLong.code(),
+                length_in_bounds,
+                tail_is_zero
+            );
+            if !key_is_intact {
+                #[cfg(debug_assertions)]
+                eprintln!(
+                    "PPT-{}: get_toml_key_str: len_ok={} tail_zero={}",
+                    TunnelError::ConfigTomlKeyTooLong.code(),
+                    length_in_bounds,
+                    tail_is_zero
+                );
+                return Err(TunnelError::ConfigTomlKeyTooLong);
+            }
+
+            let key_slice: &[u8] = match self.toml_key_bytes.get(..self.toml_key_len) {
+                Some(slice) => slice,
+                None => {
+                    #[cfg(debug_assertions)]
+                    eprintln!(
+                        "PPT-{}: get_toml_key_str: slice out of bounds",
+                        TunnelError::ConfigTomlKeyTooLong.code()
+                    );
+                    return Err(TunnelError::ConfigTomlKeyTooLong);
+                }
+            };
+            // Match-A-Function-Call (internal invariant: bytes are ASCII).
+            match std::str::from_utf8(key_slice) {
+                Ok(key_str) => Ok(key_str),
+                Err(_utf8_detail) => {
+                    #[cfg(debug_assertions)]
+                    eprintln!(
+                        "PPT-{}: get_toml_key_str: {}",
+                        TunnelError::ConfigTomlKeyTooLong.code(),
+                        _utf8_detail
+                    );
+                    Err(TunnelError::ConfigTomlKeyTooLong)
+                }
+            }
+        }
+    }
+
+    /// Writes the salt suffix (`salt_1` ..= `salt_16`) into `suffix_buffer`
+    /// and returns its length (LHF-11: index bounds-checked).
+    ///
+    /// Digits are produced by a lookup in `DECIMAL_DIGIT_ASCII`, not by
+    /// `b'0' + digit`. That avoids arithmetic and truncating casts.
+    ///
+    /// # Errors
+    /// - `ConfigSaltIndexOutOfRange` (107, internal invariant): index outside
+    ///   `SALT_TOML_INDEX_FIRST..=SALT_TOML_INDEX_LAST`. Only internal bounded
+    ///   loops call this.
+    /// - `ConfigTomlKeyTooLong` (108, internal invariant): suffix buffer
+    ///   overflow (excluded by the Part 4 const checks).
+    fn write_salt_toml_suffix_into_buffer(
+        salt_toml_index: usize,
+        suffix_buffer: &mut [u8; SALT_SUFFIX_MAX_BYTES],
+    ) -> Result<usize, TunnelError> {
+        let index_in_range: bool =
+            (SALT_TOML_INDEX_FIRST..=SALT_TOML_INDEX_LAST).contains(&salt_toml_index);
+
+        // --- Check: salt index in range (internal invariant) ---
+        #[cfg(all(debug_assertions, not(test)))]
+        debug_assert!(
+            index_in_range,
+            "PPT-{}: write_salt_toml_suffix_into_buffer: index {} out of range",
+            TunnelError::ConfigSaltIndexOutOfRange.code(),
+            salt_toml_index
+        );
+        if !index_in_range {
+            #[cfg(debug_assertions)]
+            eprintln!(
+                "PPT-{}: write_salt_toml_suffix_into_buffer: index {} out of range",
+                TunnelError::ConfigSaltIndexOutOfRange.code(),
+                salt_toml_index
+            );
+            return Err(TunnelError::ConfigSaltIndexOutOfRange);
+        }
+
+        // Index <= 99 (Part 1b const check), so tens and ones are single digits.
+        let (tens_digit_value, ones_digit_value): (usize, usize) = match (
+            salt_toml_index.checked_div(SALT_SUFFIX_DECIMAL_BASE),
+            salt_toml_index.checked_rem(SALT_SUFFIX_DECIMAL_BASE),
+        ) {
+            (Some(tens), Some(ones)) => (tens, ones),
+            _ => {
+                #[cfg(all(debug_assertions, not(test)))]
+                debug_assert!(
+                    false,
+                    "PPT-{}: write_salt_toml_suffix_into_buffer: digit split failed",
+                    TunnelError::ConfigSaltIndexOutOfRange.code()
+                );
+                #[cfg(debug_assertions)]
+                eprintln!(
+                    "PPT-{}: write_salt_toml_suffix_into_buffer: digit split failed",
+                    TunnelError::ConfigSaltIndexOutOfRange.code()
+                );
+                return Err(TunnelError::ConfigSaltIndexOutOfRange);
+            }
+        };
+        let (tens_ascii_digit, ones_ascii_digit): (&'static u8, &'static u8) = match (
+            DECIMAL_DIGIT_ASCII.get(tens_digit_value),
+            DECIMAL_DIGIT_ASCII.get(ones_digit_value),
+        ) {
+            (Some(tens_ascii), Some(ones_ascii)) => (tens_ascii, ones_ascii),
+            _ => {
+                #[cfg(all(debug_assertions, not(test)))]
+                debug_assert!(
+                    false,
+                    "PPT-{}: write_salt_toml_suffix_into_buffer: digit lookup failed",
+                    TunnelError::ConfigSaltIndexOutOfRange.code()
+                );
+                #[cfg(debug_assertions)]
+                eprintln!(
+                    "PPT-{}: write_salt_toml_suffix_into_buffer: digit lookup failed",
+                    TunnelError::ConfigSaltIndexOutOfRange.code()
+                );
+                return Err(TunnelError::ConfigSaltIndexOutOfRange);
+            }
+        };
+
+        let mut write_cursor: usize = append_bytes_to_stack_buffer(
+            suffix_buffer,
+            0,
+            TOML_SALT_SUFFIX_PREFIX,
+            TunnelError::ConfigTomlKeyTooLong,
+        )?;
+        // No leading zero: "salt_9", never "salt_09" (matches the TOML template).
+        if tens_digit_value != 0 {
+            write_cursor = append_bytes_to_stack_buffer(
+                suffix_buffer,
+                write_cursor,
+                std::slice::from_ref(tens_ascii_digit),
+                TunnelError::ConfigTomlKeyTooLong,
+            )?;
+        }
+        append_bytes_to_stack_buffer(
+            suffix_buffer,
+            write_cursor,
+            std::slice::from_ref(ones_ascii_digit),
+            TunnelError::ConfigTomlKeyTooLong,
+        )
+    }
+
+    /// Builds the TOML key `{identity_name}_{field suffix}` in a stack buffer.
+    ///
+    /// Project context: the ONLY way Part 4 produces scanner keys. Identity
+    /// names are already restricted to `[A-Za-z0-9_-]` (Part 2), so a built
+    /// key can never contain '=', '#', quotes, or whitespace.
+    ///
+    /// # Errors
+    /// - Propagates 403 (identity name recheck) and 107 (salt index).
+    /// - `ConfigTomlKeyTooLong` (108, internal invariant).
+    pub(super) fn build_identity_toml_key(
+        identity_name: &IdentityName,
+        toml_field: IdentityTomlField,
+    ) -> Result<BuiltTomlKey, TunnelError> {
+        let identity_name_bytes: &[u8] = identity_name.get_identity_name_str()?.as_bytes();
+
+        let mut salt_suffix_buffer: [u8; SALT_SUFFIX_MAX_BYTES] = [0u8; SALT_SUFFIX_MAX_BYTES];
+        let field_suffix_bytes: &[u8] = match toml_field {
+            IdentityTomlField::Ipv4AddressField => TOML_FIELD_SUFFIX_IPV4,
+            IdentityTomlField::PortField => TOML_FIELD_SUFFIX_PORT,
+            IdentityTomlField::ValidationByteField => TOML_FIELD_SUFFIX_VALIDATION_BYTE,
+            IdentityTomlField::SaltField { salt_toml_index } => {
+                let salt_suffix_len: usize =
+                    write_salt_toml_suffix_into_buffer(salt_toml_index, &mut salt_suffix_buffer)?;
+                match salt_suffix_buffer.get(..salt_suffix_len) {
+                    Some(suffix_bytes) => suffix_bytes,
+                    None => {
+                        #[cfg(debug_assertions)]
+                        eprintln!(
+                            "PPT-{}: build_identity_toml_key: salt suffix slice failed",
+                            TunnelError::ConfigTomlKeyTooLong.code()
+                        );
+                        return Err(TunnelError::ConfigTomlKeyTooLong);
+                    }
+                }
+            }
+        };
+
+        // --- Check: whole key fits (internal invariant; one decision point) ---
+        let required_key_len: Option<usize> = identity_name_bytes
+            .len()
+            .checked_add(TOML_KEY_SEPARATOR.len())
+            .and_then(|partial_len| partial_len.checked_add(field_suffix_bytes.len()));
+        let key_fits: bool =
+            matches!(required_key_len, Some(total_len) if total_len <= TOML_KEY_MAX_BYTES);
+        #[cfg(all(debug_assertions, not(test)))]
+        debug_assert!(
+            key_fits,
+            "PPT-{}: build_identity_toml_key: key for {:?} too long",
+            TunnelError::ConfigTomlKeyTooLong.code(),
+            toml_field
+        );
+        if !key_fits {
+            #[cfg(debug_assertions)]
+            eprintln!(
+                "PPT-{}: build_identity_toml_key: key for {:?} too long",
+                TunnelError::ConfigTomlKeyTooLong.code(),
+                toml_field
+            );
+            return Err(TunnelError::ConfigTomlKeyTooLong);
+        }
+
+        let mut toml_key_bytes: [u8; TOML_KEY_MAX_BYTES] = [0u8; TOML_KEY_MAX_BYTES];
+        let mut write_cursor: usize = append_bytes_to_stack_buffer(
+            &mut toml_key_bytes,
+            0,
+            identity_name_bytes,
+            TunnelError::ConfigTomlKeyTooLong,
+        )?;
+        write_cursor = append_bytes_to_stack_buffer(
+            &mut toml_key_bytes,
+            write_cursor,
+            TOML_KEY_SEPARATOR,
+            TunnelError::ConfigTomlKeyTooLong,
+        )?;
+        write_cursor = append_bytes_to_stack_buffer(
+            &mut toml_key_bytes,
+            write_cursor,
+            field_suffix_bytes,
+            TunnelError::ConfigTomlKeyTooLong,
+        )?;
+
+        Ok(BuiltTomlKey {
+            toml_key_bytes,
+            toml_key_len: write_cursor,
+        })
+    }
+
+    /// Corruption tests (TEST MODE ONLY). They live here to reach private fields.
+    #[cfg(test)]
+    #[allow(clippy::unwrap_used, clippy::arithmetic_side_effects)]
+    mod identity_toml_keys_tests {
+        use super::*;
+
+        #[test]
+        fn ppt_get_toml_key_str_detects_corrupt_len_with_code_108() {
+            let corrupt = BuiltTomlKey {
+                toml_key_bytes: [b'a'; TOML_KEY_MAX_BYTES],
+                toml_key_len: TOML_KEY_MAX_BYTES + 1,
+            };
+            let error = corrupt.get_toml_key_str().unwrap_err();
+            assert_eq!(error, TunnelError::ConfigTomlKeyTooLong);
+            assert_eq!(error.code(), 108);
+        }
+
+        #[test]
+        fn ppt_get_toml_key_str_detects_zero_len_with_code_108() {
+            let corrupt = BuiltTomlKey {
+                toml_key_bytes: [0u8; TOML_KEY_MAX_BYTES],
+                toml_key_len: 0,
+            };
+            let error = corrupt.get_toml_key_str().unwrap_err();
+            assert_eq!(error, TunnelError::ConfigTomlKeyTooLong);
+        }
+
+        #[test]
+        fn ppt_get_toml_key_str_detects_nonzero_tail_with_code_108() {
+            let mut key_bytes = [0u8; TOML_KEY_MAX_BYTES];
+            key_bytes[0] = b'a';
+            key_bytes[5] = b'x';
+            let corrupt = BuiltTomlKey {
+                toml_key_bytes: key_bytes,
+                toml_key_len: 1,
+            };
+            let error = corrupt.get_toml_key_str().unwrap_err();
+            assert_eq!(error, TunnelError::ConfigTomlKeyTooLong);
+        }
+    }
+}
+
+use identity_toml_keys::{BuiltTomlKey, IdentityTomlField, build_identity_toml_key};
+
+/// Parses a numeric config value (salts, validation byte) from raw value bytes.
+///
+/// Accepted forms (strict; nothing is silently ignored):
+/// - Decimal: ASCII digits, no leading zero (`0` alone is fine).
+/// - Hexadecimal: `0x` or `0X`, then 1+ hex digits in either case. Leading
+///   zeros are allowed (`0x00000044`), so fixed-width hex keys stay readable.
+///
+/// Rejected: empty input, a bare `0x`, signs, whitespace (no trimming), `_`
+/// separators, other prefixes (`0b`, `0o`), and values above `u32::MAX`.
+///
+/// Key material: the value text is NEVER printed, not even in debug builds.
+/// Callers know which key was being parsed.
+///
+/// # Errors (input validation)
+/// - `ConfigU32ValueEmpty` (109)
+/// - `ConfigU32ValueInvalidDigit` (110)
+/// - `ConfigU32ValueOverflow` (111)
+fn parse_config_u32_value_bytes(value_bytes: &[u8]) -> Result<u32, TunnelError> {
+    // --- Check: non-empty ---
+    if value_bytes.is_empty() {
+        #[cfg(debug_assertions)]
+        eprintln!(
+            "PPT-{}: parse_config_u32_value_bytes: empty value",
+            TunnelError::ConfigU32ValueEmpty.code()
+        );
+        return Err(TunnelError::ConfigU32ValueEmpty);
+    }
+
+    // Slice pattern: no indexing.
+    let (digit_bytes, digit_radix): (&[u8], u32) = match value_bytes {
+        [b'0', b'x' | b'X', hex_digit_bytes @ ..] => (hex_digit_bytes, CONFIG_NUMBER_RADIX_HEX),
+        decimal_digit_bytes => (decimal_digit_bytes, CONFIG_NUMBER_RADIX_DECIMAL),
+    };
+
+    // --- Check: digits present after a hex prefix ---
+    if digit_bytes.is_empty() {
+        #[cfg(debug_assertions)]
+        eprintln!(
+            "PPT-{}: parse_config_u32_value_bytes: hex prefix without digits",
+            TunnelError::ConfigU32ValueEmpty.code()
+        );
+        return Err(TunnelError::ConfigU32ValueEmpty);
+    }
+
+    // --- Check: no decimal leading zero (avoids octal-style ambiguity) ---
+    if digit_radix == CONFIG_NUMBER_RADIX_DECIMAL
+        && digit_bytes.len() > 1
+        && digit_bytes.first() == Some(&b'0')
+    {
+        #[cfg(debug_assertions)]
+        eprintln!(
+            "PPT-{}: parse_config_u32_value_bytes: decimal leading zero",
+            TunnelError::ConfigU32ValueInvalidDigit.code()
+        );
+        return Err(TunnelError::ConfigU32ValueInvalidDigit);
+    }
+
+    let mut accumulated_value: u32 = 0;
+    // Bounded loop: one iteration per value byte (value buffer <= 32 bytes).
+    for &digit_byte in digit_bytes.iter() {
+        // `to_digit` accepts ASCII only; every non-ASCII byte maps to None.
+        let digit_value: u32 = match char::from(digit_byte).to_digit(digit_radix) {
+            Some(digit) => digit,
+            None => {
+                #[cfg(debug_assertions)]
+                eprintln!(
+                    "PPT-{}: parse_config_u32_value_bytes: invalid digit for radix {}",
+                    TunnelError::ConfigU32ValueInvalidDigit.code(),
+                    digit_radix
+                );
+                return Err(TunnelError::ConfigU32ValueInvalidDigit);
+            }
+        };
+        accumulated_value = match accumulated_value
+            .checked_mul(digit_radix)
+            .and_then(|shifted_value| shifted_value.checked_add(digit_value))
+        {
+            Some(next_value) => next_value,
+            None => {
+                #[cfg(debug_assertions)]
+                eprintln!(
+                    "PPT-{}: parse_config_u32_value_bytes: value exceeds u32",
+                    TunnelError::ConfigU32ValueOverflow.code()
+                );
+                return Err(TunnelError::ConfigU32ValueOverflow);
+            }
+        };
+    }
+    Ok(accumulated_value)
+}
+
+/// Builds the default absolute config path `<executable directory>/tunnel.toml`.
+///
+/// Project context: used when `--config` is not given (Part 9). There is NO
+/// fallback to the working directory (LHF-24): the working directory depends
+/// on how the binary was launched, so a relative lookup could silently read
+/// a different file.
+///
+/// Notes:
+/// - `std::env::current_exe` resolves symlinks on Linux (`/proc/self/exe`),
+///   so the config is expected next to the real binary.
+/// - `current_exe` returns a heap `PathBuf`. This is a startup-only std
+///   allocation (see module docs, Intended Scope). The path itself is then
+///   assembled in a stack buffer.
+/// - The directory must itself be absolute. Otherwise an empty or relative
+///   parent would join to a WRONG absolute path (e.g. `"" + "/tunnel.toml"`
+///   would point at the filesystem root).
+/// - The path is never printed (PII rule), not even in debug builds.
+///
+/// # Errors
+/// `ConfigExePathFailed` (104, OS/environment) for every failure: executable
+/// unresolvable, no parent, not UTF-8, not absolute, or too long for
+/// `CONFIG_PATH_MAX_BYTES`. The user's remedy is the same in each case:
+/// pass `--config <absolute path>`.
+fn build_default_config_path_from_executable_directory() -> Result<ConfigFilePath, TunnelError> {
+    // Match-A-Function-Call (OS case).
+    let executable_path: std::path::PathBuf = match std::env::current_exe() {
+        Ok(path) => path,
+        Err(_exe_detail) => {
+            #[cfg(debug_assertions)]
+            eprintln!(
+                "PPT-{}: build_default_config_path_from_executable_directory: current_exe: {:?}",
+                TunnelError::ConfigExePathFailed.code(),
+                _exe_detail.kind()
+            );
+            return Err(TunnelError::ConfigExePathFailed);
+        }
+    };
+    let executable_directory: &std::path::Path = match executable_path.parent() {
+        Some(directory) => directory,
+        None => {
+            #[cfg(debug_assertions)]
+            eprintln!(
+                "PPT-{}: build_default_config_path_from_executable_directory: no parent dir",
+                TunnelError::ConfigExePathFailed.code()
+            );
+            return Err(TunnelError::ConfigExePathFailed);
+        }
+    };
+    let executable_directory_text: &str = match executable_directory.to_str() {
+        Some(directory_text) => directory_text,
+        None => {
+            #[cfg(debug_assertions)]
+            eprintln!(
+                "PPT-{}: build_default_config_path_from_executable_directory: dir not UTF-8",
+                TunnelError::ConfigExePathFailed.code()
+            );
+            return Err(TunnelError::ConfigExePathFailed);
+        }
+    };
+    let executable_directory_bytes: &[u8] = executable_directory_text.as_bytes();
+
+    // --- Check: directory is absolute (see doc: prevents a wrong join) ---
+    if executable_directory_bytes.first() != Some(&b'/') {
+        #[cfg(debug_assertions)]
+        eprintln!(
+            "PPT-{}: build_default_config_path_from_executable_directory: dir not absolute",
+            TunnelError::ConfigExePathFailed.code()
+        );
+        return Err(TunnelError::ConfigExePathFailed);
+    }
+
+    let mut config_path_buffer: [u8; CONFIG_PATH_MAX_BYTES] = [0u8; CONFIG_PATH_MAX_BYTES];
+    let mut write_cursor: usize = append_bytes_to_stack_buffer(
+        &mut config_path_buffer,
+        0,
+        executable_directory_bytes,
+        TunnelError::ConfigExePathFailed,
+    )?;
+    // Root directory "/" already ends with the separator; avoid "//tunnel.toml".
+    if executable_directory_bytes.last() != CONFIG_PATH_SEPARATOR.first() {
+        write_cursor = append_bytes_to_stack_buffer(
+            &mut config_path_buffer,
+            write_cursor,
+            CONFIG_PATH_SEPARATOR,
+            TunnelError::ConfigExePathFailed,
+        )?;
+    }
+    write_cursor = append_bytes_to_stack_buffer(
+        &mut config_path_buffer,
+        write_cursor,
+        CONFIG_FILE_NAME.as_bytes(),
+        TunnelError::ConfigExePathFailed,
+    )?;
+
+    let config_path_bytes: &[u8] = match config_path_buffer.get(..write_cursor) {
+        Some(path_bytes) => path_bytes,
+        None => {
+            #[cfg(debug_assertions)]
+            eprintln!(
+                "PPT-{}: build_default_config_path_from_executable_directory: slice failed",
+                TunnelError::ConfigExePathFailed.code()
+            );
+            return Err(TunnelError::ConfigExePathFailed);
+        }
+    };
+    // Joined from a &str and an ASCII literal, so UTF-8; checked anyway.
+    let config_path_text: &str = match std::str::from_utf8(config_path_bytes) {
+        Ok(path_text) => path_text,
+        Err(_utf8_detail) => {
+            #[cfg(debug_assertions)]
+            eprintln!(
+                "PPT-{}: build_default_config_path_from_executable_directory: {}",
+                TunnelError::ConfigExePathFailed.code(),
+                _utf8_detail
+            );
+            return Err(TunnelError::ConfigExePathFailed);
+        }
+    };
+    // Re-validate through the one ConfigFilePath constructor. Any failure here
+    // is reported as 104 (exe-dir context), with the inner code shown in debug.
+    match ConfigFilePath::parse_absolute_config_path(config_path_text) {
+        Ok(config_file_path) => Ok(config_file_path),
+        Err(_inner_detail) => {
+            #[cfg(debug_assertions)]
+            eprintln!(
+                "PPT-{}: build_default_config_path_from_executable_directory: inner {}",
+                TunnelError::ConfigExePathFailed.code(),
+                _inner_detail
+            );
+            Err(TunnelError::ConfigExePathFailed)
+        }
+    }
+}
+
+/// Loads and validates one identity's complete record from the shared config.
+///
+/// Project context: called once for the self identity (bind endpoint and
+/// decrypt keys) and once per peer (destination and encrypt keys) at startup
+/// (Part 9). Fields are read in template order: `{name}_ip4`, `{name}_port`,
+/// `{name}_salt_1..=16`, `{name}_val`. Every field is REQUIRED; there are no
+/// defaults (LHF-1).
+///
+/// Intentionally ONE flat function, so the full field list and its validation
+/// chain can be audited in one place.
+///
+/// # Errors (root-cause codes propagated unchanged)
+/// - 107, 108, 403: key building (internal invariants).
+/// - 130-142, 409: scanner (e.g. 134 field missing, 132 file not openable).
+/// - 103: IPv4 or port value not UTF-8.
+/// - 101, 112-115: IPv4 text. 100: port text.
+/// - 109-111: salt or validation-byte number text.
+/// - 122: all salts zero. 106: validation byte > 255.
+/// - 401-405: integrity rechecks while assembling the record.
+fn load_identity_record_from_toml(
+    config_file_path: &ConfigFilePath,
+    identity_name: &IdentityName,
+) -> Result<IdentityRecord, TunnelError> {
+    // ----- Field 1: IPv4 address (`{name}_ip4`) -----
+    let ipv4_toml_key: BuiltTomlKey =
+        build_identity_toml_key(identity_name, IdentityTomlField::Ipv4AddressField)?;
+    let ipv4_toml_key_str: &str = ipv4_toml_key.get_toml_key_str()?;
+    let scanned_ipv4_value: ScannedTomlValue<TOML_IPV4_VALUE_MAX_BYTES> =
+        read_single_line_string_field_from_toml_no_heap::<TOML_IPV4_VALUE_MAX_BYTES>(
+            config_file_path,
+            ipv4_toml_key_str,
+        )?;
+    // Match-A-Function-Call (input validation: config bytes may be anything).
+    let ipv4_value_text: &str =
+        match std::str::from_utf8(scanned_ipv4_value.get_scanned_value_bytes()?) {
+            Ok(value_text) => value_text,
+            Err(_utf8_detail) => {
+                #[cfg(debug_assertions)]
+                eprintln!(
+                    "PPT-{}: load_identity_record_from_toml: {} not UTF-8: {}",
+                    TunnelError::ConfigInvalidToml.code(),
+                    ipv4_toml_key_str,
+                    _utf8_detail
+                );
+                return Err(TunnelError::ConfigInvalidToml);
+            }
+        };
+    let endpoint_ipv4_address: Ipv4Address = Ipv4Address::parse_ipv4_dotted_quad(ipv4_value_text)?;
+
+    // ----- Field 2: port (`{name}_port`) -----
+    let port_toml_key: BuiltTomlKey =
+        build_identity_toml_key(identity_name, IdentityTomlField::PortField)?;
+    let port_toml_key_str: &str = port_toml_key.get_toml_key_str()?;
+    let scanned_port_value: ScannedTomlValue<TOML_PORT_VALUE_MAX_BYTES> =
+        read_single_line_string_field_from_toml_no_heap::<TOML_PORT_VALUE_MAX_BYTES>(
+            config_file_path,
+            port_toml_key_str,
+        )?;
+    let port_value_text: &str =
+        match std::str::from_utf8(scanned_port_value.get_scanned_value_bytes()?) {
+            Ok(value_text) => value_text,
+            Err(_utf8_detail) => {
+                #[cfg(debug_assertions)]
+                eprintln!(
+                    "PPT-{}: load_identity_record_from_toml: {} not UTF-8: {}",
+                    TunnelError::ConfigInvalidToml.code(),
+                    port_toml_key_str,
+                    _utf8_detail
+                );
+                return Err(TunnelError::ConfigInvalidToml);
+            }
+        };
+    let endpoint_port: Port = Port::parse_port_decimal_text(port_value_text)?;
+
+    // ----- Fields 3..=18: salts (`{name}_salt_1` ..= `{name}_salt_16`) -----
+    // Key material: values never printed. Zip bounds the loop to SALT_COUNT;
+    // the Part 1b const checks guarantee the TOML index range has exactly
+    // SALT_COUNT entries (FIRST == 1, LAST == SALT_COUNT).
+    let mut parsed_salt_values: [u32; SALT_COUNT] = [0u32; SALT_COUNT];
+    for (salt_value_slot, salt_toml_index) in parsed_salt_values
+        .iter_mut()
+        .zip(SALT_TOML_INDEX_FIRST..=SALT_TOML_INDEX_LAST)
+    {
+        let salt_toml_key: BuiltTomlKey = build_identity_toml_key(
+            identity_name,
+            IdentityTomlField::SaltField { salt_toml_index },
+        )?;
+        let scanned_salt_value: ScannedTomlValue<TOML_U32_VALUE_MAX_BYTES> =
+            read_single_line_string_field_from_toml_no_heap::<TOML_U32_VALUE_MAX_BYTES>(
+                config_file_path,
+                salt_toml_key.get_toml_key_str()?,
+            )?;
+        *salt_value_slot =
+            parse_config_u32_value_bytes(scanned_salt_value.get_scanned_value_bytes()?)?;
+    }
+
+    // ----- Field 19: validation byte (`{name}_val`) -----
+    let validation_toml_key: BuiltTomlKey =
+        build_identity_toml_key(identity_name, IdentityTomlField::ValidationByteField)?;
+    let scanned_validation_value: ScannedTomlValue<TOML_U32_VALUE_MAX_BYTES> =
+        read_single_line_string_field_from_toml_no_heap::<TOML_U32_VALUE_MAX_BYTES>(
+            config_file_path,
+            validation_toml_key.get_toml_key_str()?,
+        )?;
+    let validation_config_value: u32 =
+        parse_config_u32_value_bytes(scanned_validation_value.get_scanned_value_bytes()?)?;
+
+    // ----- Assemble (each constructor rechecks its parts) -----
+    let record_key_set: KeySet = KeySet::from_validated_key_parts(
+        SaltSet::from_parsed_salt_values(parsed_salt_values)?,
+        ValidationByte::from_config_value_u32(validation_config_value)?,
+    )?;
+    let record_endpoint: Endpoint =
+        Endpoint::from_validated_endpoint_parts(endpoint_ipv4_address, endpoint_port)?;
+    IdentityRecord::from_validated_record_parts(*identity_name, record_endpoint, record_key_set)
+}
+
+// =============================================================================
+// PART 10: TESTS (test mode only). unwrap/assert/indexing allowed here only.
+// =============================================================================
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation
+)]
+mod pingpong_tunnel_tests {
+    use super::*;
+
+    /// Every variant with its permanent code number (77 entries). Guards the
+    /// APPEND-ONLY rule: renumbering any variant fails a test. When adding a
+    /// variant, add one row here.
+    const ERROR_CODE_TABLE_FOR_TESTS: &[(TunnelError, u16)] = &[
+        (TunnelError::SocketBindFailed, 1),
+        (TunnelError::SocketReadFailed, 3),
+        (TunnelError::SocketWriteFailed, 4),
+        (TunnelError::SocketCloneFailed, 5),
+        (TunnelError::SocketSendIncomplete, 6),
+        (TunnelError::UdpPacketTruncated, 10),
+        (TunnelError::UdpTimestampStale, 11),
+        (TunnelError::UdpReplayDetected, 12),
+        (TunnelError::UdpChecksumMismatch, 13),
+        (TunnelError::TerminalStdinReadFailed, 30),
+        (TunnelError::TerminalStdoutWriteFailed, 31),
+        (TunnelError::TerminalStdoutFlushFailed, 32),
+        (TunnelError::NonceEntropyOpenFailed, 50),
+        (TunnelError::NonceEntropyReadFailed, 51),
+        (TunnelError::ClockBeforeUnixEpoch, 52),
+        (TunnelError::ClockTimestampExceedsU32, 53),
+        (TunnelError::ConfigInvalidPort, 100),
+        (TunnelError::ConfigInvalidIp, 101),
+        (TunnelError::ConfigInvalidArgs, 102),
+        (TunnelError::ConfigInvalidToml, 103),
+        (TunnelError::ConfigExePathFailed, 104),
+        (TunnelError::ConfigNoPeersConfigured, 105),
+        (TunnelError::ConfigValidationByteOutOfRange, 106),
+        (TunnelError::ConfigSaltIndexOutOfRange, 107),
+        (TunnelError::ConfigTomlKeyTooLong, 108),
+        (TunnelError::ConfigU32ValueEmpty, 109),
+        (TunnelError::ConfigU32ValueInvalidDigit, 110),
+        (TunnelError::ConfigU32ValueOverflow, 111),
+        (TunnelError::ConfigIpv4OctetEmpty, 112),
+        (TunnelError::ConfigIpv4OctetLeadingZero, 113),
+        (TunnelError::ConfigIpv4OctetOutOfRange, 114),
+        (TunnelError::ConfigIpv4WrongOctetCount, 115),
+        (TunnelError::ConfigIdentityNameEmpty, 116),
+        (TunnelError::ConfigIdentityNameInvalidChar, 117),
+        (TunnelError::ConfigIdentityNameTooLong, 118),
+        (TunnelError::ConfigPathTooLong, 119),
+        (TunnelError::ConfigPathNotUnicode, 120),
+        (TunnelError::ConfigPathNotAbsolute, 121),
+        (TunnelError::ConfigSaltSetAllZero, 122),
+        (TunnelError::TomlEmptyKey, 130),
+        (TunnelError::TomlOutputBufferZeroSized, 131),
+        (TunnelError::TomlFileOpenFailed, 132),
+        (TunnelError::TomlFileReadFailed, 133),
+        (TunnelError::TomlFieldNotFound, 134),
+        (TunnelError::TomlValueExceedsOutputBuffer, 135),
+        (TunnelError::TomlValueUnterminatedAtEof, 136),
+        (TunnelError::TomlSafetyBudgetExhausted, 137),
+        (TunnelError::TomlScannedValueLengthCorrupt, 138),
+        (TunnelError::TomlQuotedValueContainsLineBreak, 139),
+        (TunnelError::TomlUnexpectedTextAfterValue, 140),
+        (TunnelError::TomlReadCountExceedsChunk, 141),
+        (TunnelError::TomlScannerCounterOverflow, 142),
+        (TunnelError::CliFlagMissingValue, 160),
+        (TunnelError::CliValueTooLong, 161),
+        (TunnelError::CliTooManyPeers, 162),
+        (TunnelError::CliUnknownArgument, 163),
+        (TunnelError::CliArgumentNotUnicode, 164),
+        (TunnelError::CliDuplicateFlag, 165),
+        (TunnelError::PromptInputTooLong, 180),
+        (TunnelError::PromptInputNotUnicode, 181),
+        (TunnelError::CryptoByte63Failed, 200),
+        (TunnelError::CryptoByte62Failed, 201),
+        (TunnelError::CryptoInvalidAscii, 202),
+        (TunnelError::CryptoValidationByteMismatch, 203),
+        (TunnelError::CryptoPaddingNotZero, 204),
+        (TunnelError::CryptoTableNotPermutation, 205),
+        (TunnelError::InternalThreadSpawnFailed, 300),
+        (TunnelError::InternalErrorCodeRenderFailed, 400),
+        (TunnelError::InternalPortIntegrityCheckFailed, 401),
+        (TunnelError::InternalIpv4IntegrityCheckFailed, 402),
+        (TunnelError::InternalIdentityNameIntegrityCheckFailed, 403),
+        (TunnelError::InternalValidationByteIntegrityCheckFailed, 404),
+        (TunnelError::InternalSaltSetIntegrityCheckFailed, 405),
+        (TunnelError::InternalPeerRosterIntegrityCheckFailed, 406),
+        (TunnelError::InternalPeerRosterFull, 407),
+        (TunnelError::InternalReplayFilterIntegrityCheckFailed, 408),
+        (TunnelError::InternalConfigPathIntegrityCheckFailed, 409),
+    ];
+
+    #[test]
+    fn ppt_error_code_table_numbers_are_stable() {
+        for (variant, expected_code) in ERROR_CODE_TABLE_FOR_TESTS.iter() {
+            assert_eq!(variant.code(), *expected_code, "renumbered: {:?}", variant);
+        }
+    }
+
+    #[test]
+    fn ppt_is_retryable_only_socket_transients() {
+        for (variant, _code) in ERROR_CODE_TABLE_FOR_TESTS.iter() {
+            let expected_retryable = matches!(
+                variant,
+                TunnelError::SocketReadFailed
+                    | TunnelError::SocketWriteFailed
+                    | TunnelError::SocketSendIncomplete
+            );
+            assert_eq!(variant.is_retryable(), expected_retryable, "{:?}", variant);
+        }
+    }
+
+    #[test]
+    fn ppt_render_code_decimal_matches_code_for_every_variant() {
+        for (variant, expected_code) in ERROR_CODE_TABLE_FOR_TESTS.iter() {
+            let mut render_buffer = [0u8; ERROR_CODE_DECIMAL_MAX_DIGITS];
+            let rendered = variant.render_code_decimal(&mut render_buffer).unwrap();
+            assert_eq!(rendered, expected_code.to_string());
+        }
+    }
+
+    #[test]
+    fn ppt_display_includes_code_prefix() {
+        let text = TunnelError::UdpChecksumMismatch.to_string();
+        assert!(text.starts_with("PPT-13: "), "got {}", text);
+    }
+
+    #[test]
+    fn ppt_error_size_is_two_bytes() {
+        assert_eq!(std::mem::size_of::<TunnelError>(), 2);
+    }
+
+    // ----- Part 2: validated custom types (public constructors only) ---------
+
+    /// TEST FIXTURE ONLY. Builds a complete IdentityRecord from text parts and
+    /// a deterministic, non-zero salt pattern. Compiled only in test mode;
+    /// never a default key. Reused by later parts' tests.
+    fn build_fixture_identity_record_for_tests(
+        identity_name_text: &str,
+        ipv4_text: &str,
+        port_text: &str,
+        salt_pattern_seed: u32,
+        validation_value: u32,
+    ) -> IdentityRecord {
+        let mut fixture_salt_values = [0u32; SALT_COUNT];
+        for (salt_index, salt_slot) in fixture_salt_values.iter_mut().enumerate() {
+            *salt_slot = salt_pattern_seed ^ 0x9E37_79B9u32.wrapping_mul(salt_index as u32 + 1);
+        }
+        let identity_name = IdentityName::parse_identity_name(identity_name_text).unwrap();
+        let endpoint = Endpoint::from_validated_endpoint_parts(
+            Ipv4Address::parse_ipv4_dotted_quad(ipv4_text).unwrap(),
+            Port::parse_port_decimal_text(port_text).unwrap(),
+        )
+        .unwrap();
+        let key_set = KeySet::from_validated_key_parts(
+            SaltSet::from_parsed_salt_values(fixture_salt_values).unwrap(),
+            ValidationByte::from_config_value_u32(validation_value).unwrap(),
+        )
+        .unwrap();
+        IdentityRecord::from_validated_record_parts(identity_name, endpoint, key_set).unwrap()
+    }
+
+    #[test]
+    fn ppt_parse_port_decimal_text_accepts_valid_ports() {
+        assert_eq!(
+            Port::parse_port_decimal_text("1")
+                .unwrap()
+                .get_port_number()
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            Port::parse_port_decimal_text("40001")
+                .unwrap()
+                .get_port_number()
+                .unwrap(),
+            40001
+        );
+        assert_eq!(
+            Port::parse_port_decimal_text("65535")
+                .unwrap()
+                .get_port_number()
+                .unwrap(),
+            65535
+        );
+    }
+
+    #[test]
+    fn ppt_parse_port_decimal_text_rejects_invalid_with_code_100() {
+        for bad_port_text in [
+            "", "0", "65536", "99999999", "08080", "80a", " 80", "+80", "-1",
+        ] {
+            let error = Port::parse_port_decimal_text(bad_port_text).unwrap_err();
+            assert_eq!(
+                error,
+                TunnelError::ConfigInvalidPort,
+                "input {:?}",
+                bad_port_text
+            );
+            assert_eq!(error.code(), 100);
+        }
+    }
+
+    #[test]
+    fn ppt_parse_ipv4_dotted_quad_accepts_valid_addresses() {
+        let parsed = Ipv4Address::parse_ipv4_dotted_quad("192.168.1.10").unwrap();
+        assert_eq!(
+            parsed.get_ipv4_addr().unwrap(),
+            std::net::Ipv4Addr::new(192, 168, 1, 10)
+        );
+        let unspecified = Ipv4Address::parse_ipv4_dotted_quad("0.0.0.0").unwrap();
+        assert_eq!(
+            unspecified.get_ipv4_addr().unwrap(),
+            std::net::Ipv4Addr::UNSPECIFIED
+        );
+        let max = Ipv4Address::parse_ipv4_dotted_quad("255.255.255.255").unwrap();
+        assert_eq!(max.get_ipv4_addr().unwrap(), std::net::Ipv4Addr::BROADCAST);
+    }
+
+    #[test]
+    fn ppt_parse_ipv4_dotted_quad_rejects_invalid_char_with_code_101() {
+        for bad in ["1.2.3.a", " 1.2.3.4", "1.2.3.4 ", "1,2,3,4", "1.2.-3.4"] {
+            let error = Ipv4Address::parse_ipv4_dotted_quad(bad).unwrap_err();
+            assert_eq!(error, TunnelError::ConfigInvalidIp, "input {:?}", bad);
+            assert_eq!(error.code(), 101);
+        }
+    }
+
+    #[test]
+    fn ppt_parse_ipv4_dotted_quad_rejects_empty_octet_with_code_112() {
+        for bad in ["", "1..2.3", ".1.2.3", "1.2.3.", "...."] {
+            let error = Ipv4Address::parse_ipv4_dotted_quad(bad).unwrap_err();
+            assert_eq!(error, TunnelError::ConfigIpv4OctetEmpty, "input {:?}", bad);
+            assert_eq!(error.code(), 112);
+        }
+    }
+
+    #[test]
+    fn ppt_parse_ipv4_dotted_quad_rejects_leading_zero_with_code_113() {
+        for bad in ["010.1.1.1", "00.1.1.1", "1.2.3.04"] {
+            let error = Ipv4Address::parse_ipv4_dotted_quad(bad).unwrap_err();
+            assert_eq!(
+                error,
+                TunnelError::ConfigIpv4OctetLeadingZero,
+                "input {:?}",
+                bad
+            );
+            assert_eq!(error.code(), 113);
+        }
+    }
+
+    #[test]
+    fn ppt_parse_ipv4_dotted_quad_rejects_out_of_range_with_code_114() {
+        for bad in ["256.1.1.1", "1.2.3.999", "1234.1.1.1"] {
+            let error = Ipv4Address::parse_ipv4_dotted_quad(bad).unwrap_err();
+            assert_eq!(
+                error,
+                TunnelError::ConfigIpv4OctetOutOfRange,
+                "input {:?}",
+                bad
+            );
+            assert_eq!(error.code(), 114);
+        }
+    }
+
+    #[test]
+    fn ppt_parse_ipv4_dotted_quad_rejects_wrong_count_with_code_115() {
+        for bad in ["1.2.3", "1", "1.2.3.4.5"] {
+            let error = Ipv4Address::parse_ipv4_dotted_quad(bad).unwrap_err();
+            assert_eq!(
+                error,
+                TunnelError::ConfigIpv4WrongOctetCount,
+                "input {:?}",
+                bad
+            );
+            assert_eq!(error.code(), 115);
+        }
+    }
+
+    #[test]
+    fn ppt_parse_identity_name_accepts_and_round_trips() {
+        for good in ["alice", "Bob_North", "team-4", "a", "A1_b2-C3"] {
+            let parsed = IdentityName::parse_identity_name(good).unwrap();
+            assert_eq!(parsed.get_identity_name_str().unwrap(), good);
+        }
+        let max_len_name = "n".repeat(IDENTITY_NAME_MAX_BYTES);
+        let parsed = IdentityName::parse_identity_name(&max_len_name).unwrap();
+        assert_eq!(parsed.get_identity_name_str().unwrap(), max_len_name);
+    }
+
+    #[test]
+    fn ppt_parse_identity_name_rejects_empty_with_code_116() {
+        let error = IdentityName::parse_identity_name("").unwrap_err();
+        assert_eq!(error, TunnelError::ConfigIdentityNameEmpty);
+        assert_eq!(error.code(), 116);
+    }
+
+    #[test]
+    fn ppt_parse_identity_name_rejects_invalid_char_with_code_117() {
+        for bad in ["al ice", "a=b", "a#b", "\"alice\"", "alice\n", "café"] {
+            let error = IdentityName::parse_identity_name(bad).unwrap_err();
+            assert_eq!(
+                error,
+                TunnelError::ConfigIdentityNameInvalidChar,
+                "input {:?}",
+                bad
+            );
+            assert_eq!(error.code(), 117);
+        }
+    }
+
+    #[test]
+    fn ppt_parse_identity_name_rejects_too_long_with_code_118() {
+        let too_long = "n".repeat(IDENTITY_NAME_MAX_BYTES + 1);
+        let error = IdentityName::parse_identity_name(&too_long).unwrap_err();
+        assert_eq!(error, TunnelError::ConfigIdentityNameTooLong);
+        assert_eq!(error.code(), 118);
+    }
+
+    #[test]
+    fn ppt_from_config_value_u32_validation_byte_bounds_with_code_106() {
+        assert_eq!(
+            ValidationByte::from_config_value_u32(0)
+                .unwrap()
+                .get_validation_byte_value()
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            ValidationByte::from_config_value_u32(255)
+                .unwrap()
+                .get_validation_byte_value()
+                .unwrap(),
+            255
+        );
+        // Previously truncated silently by `as u8` (LHF-10): 0x144 would have become 0x44.
+        for bad in [256u32, 0x144, u32::MAX] {
+            let error = ValidationByte::from_config_value_u32(bad).err().unwrap();
+            assert_eq!(error, TunnelError::ConfigValidationByteOutOfRange);
+            assert_eq!(error.code(), 106);
+        }
+    }
+
+    #[test]
+    fn ppt_from_parsed_salt_values_rejects_all_zero_with_code_122() {
+        let error = SaltSet::from_parsed_salt_values([0u32; SALT_COUNT])
+            .err()
+            .unwrap();
+        assert_eq!(error, TunnelError::ConfigSaltSetAllZero);
+        assert_eq!(error.code(), 122);
+        // A single non-zero salt is accepted (this is not a strength test).
+        let mut one_nonzero = [0u32; SALT_COUNT];
+        one_nonzero[SALT_COUNT - 1] = 1;
+        assert!(SaltSet::from_parsed_salt_values(one_nonzero).is_ok());
+    }
+
+    #[test]
+    fn ppt_get_salt_groups_per_table_splits_halves_in_order() {
+        let mut ordered_salts = [0u32; SALT_COUNT];
+        for (salt_index, salt_slot) in ordered_salts.iter_mut().enumerate() {
+            *salt_slot = salt_index as u32 + 100;
+        }
+        let salt_set = SaltSet::from_parsed_salt_values(ordered_salts).unwrap();
+        let (table_1_group, table_2_group) = salt_set.get_salt_groups_per_table().unwrap();
+        assert_eq!(table_1_group[..], ordered_salts[..SALT_GROUP_SIZE]);
+        assert_eq!(table_2_group[..], ordered_salts[SALT_GROUP_SIZE..]);
+    }
+
+    #[test]
+    fn ppt_get_socket_address_v4_round_trips() {
+        let record =
+            build_fixture_identity_record_for_tests("alice", "127.0.0.1", "40001", 7, 0x44);
+        let socket_address = record
+            .borrow_record_endpoint()
+            .get_socket_address_v4()
+            .unwrap();
+        assert_eq!(socket_address, "127.0.0.1:40001".parse().unwrap());
+        assert_eq!(
+            record
+                .borrow_record_key_set()
+                .get_expected_validation_byte()
+                .unwrap(),
+            0x44
+        );
+        assert_eq!(
+            record
+                .borrow_record_identity_name()
+                .get_identity_name_str()
+                .unwrap(),
+            "alice"
+        );
+    }
+
+    #[test]
+    fn ppt_require_at_least_one_peer_configured_rejects_empty_with_code_105() {
+        let roster = PeerRoster::create_empty_peer_roster();
+        let error = roster.require_at_least_one_peer_configured().unwrap_err();
+        assert_eq!(error, TunnelError::ConfigNoPeersConfigured);
+        assert_eq!(error.code(), 105);
+    }
+
+    #[test]
+    fn ppt_iterate_peer_records_preserves_order() {
+        let mut roster = PeerRoster::create_empty_peer_roster();
+        roster
+            .append_peer_record(build_fixture_identity_record_for_tests(
+                "alice",
+                "127.0.0.1",
+                "40001",
+                1,
+                1,
+            ))
+            .unwrap();
+        roster
+            .append_peer_record(build_fixture_identity_record_for_tests(
+                "carol",
+                "127.0.0.1",
+                "40003",
+                3,
+                3,
+            ))
+            .unwrap();
+        roster.require_at_least_one_peer_configured().unwrap();
+        assert_eq!(roster.get_peer_count().unwrap(), 2);
+        let mut seen_names: Vec<String> = Vec::new();
+        for peer_record in roster.iterate_peer_records().unwrap() {
+            seen_names.push(
+                peer_record
+                    .borrow_record_identity_name()
+                    .get_identity_name_str()
+                    .unwrap()
+                    .to_string(),
+            );
+        }
+        assert_eq!(seen_names, vec!["alice".to_string(), "carol".to_string()]);
+    }
+
+    // ----- Part 3a: replay filter --------------------------------------------
+
+    #[test]
+    fn ppt_check_packet_identity_not_replayed_detects_replay_with_code_12() {
+        let mut replay_filter = ReplayFilter::create_empty_replay_filter();
+        let identity =
+            ReplayPacketIdentity::from_plaintext_header_fields(1_700_000_000, 0xDEAD_BEEF);
+        replay_filter
+            .check_packet_identity_not_replayed(identity)
+            .unwrap();
+        replay_filter
+            .record_accepted_packet_identity(identity)
+            .unwrap();
+        let error = replay_filter
+            .check_packet_identity_not_replayed(identity)
+            .unwrap_err();
+        assert_eq!(error, TunnelError::UdpReplayDetected);
+        assert_eq!(error.code(), 12);
+    }
+
+    #[test]
+    fn ppt_check_packet_identity_not_replayed_never_inserts_lhf8() {
+        // LHF-8: unauthenticated checks must not flush history.
+        let mut replay_filter = ReplayFilter::create_empty_replay_filter();
+        let accepted = ReplayPacketIdentity::from_plaintext_header_fields(100, 1);
+        replay_filter
+            .record_accepted_packet_identity(accepted)
+            .unwrap();
+        for forged_nonce in 0..(REPLAY_HISTORY_LEN as u32 * 4) {
+            let forged =
+                ReplayPacketIdentity::from_plaintext_header_fields(100, forged_nonce + 1000);
+            replay_filter
+                .check_packet_identity_not_replayed(forged)
+                .unwrap();
+        }
+        assert_eq!(
+            replay_filter
+                .check_packet_identity_not_replayed(accepted)
+                .unwrap_err(),
+            TunnelError::UdpReplayDetected
+        );
+    }
+
+    #[test]
+    fn ppt_check_packet_identity_not_replayed_empty_slots_are_not_zero_identity() {
+        // v6 pre-filled (0, 0); a fresh filter must accept the (0, 0) identity.
+        let replay_filter = ReplayFilter::create_empty_replay_filter();
+        let zero_identity = ReplayPacketIdentity::from_plaintext_header_fields(0, 0);
+        replay_filter
+            .check_packet_identity_not_replayed(zero_identity)
+            .unwrap();
+    }
+
+    #[test]
+    fn ppt_record_accepted_packet_identity_evicts_oldest_after_wrap() {
+        // Documents the known ring limitation: entry N+1 evicts entry 1.
+        let mut replay_filter = ReplayFilter::create_empty_replay_filter();
+        for nonce_value in 0..=(REPLAY_HISTORY_LEN as u32) {
+            replay_filter
+                .record_accepted_packet_identity(
+                    ReplayPacketIdentity::from_plaintext_header_fields(5, nonce_value),
+                )
+                .unwrap();
+        }
+        let evicted = ReplayPacketIdentity::from_plaintext_header_fields(5, 0);
+        replay_filter
+            .check_packet_identity_not_replayed(evicted)
+            .unwrap();
+        let retained = ReplayPacketIdentity::from_plaintext_header_fields(5, 1);
+        assert_eq!(
+            replay_filter
+                .check_packet_identity_not_replayed(retained)
+                .unwrap_err(),
+            TunnelError::UdpReplayDetected
+        );
+    }
+
+    // ----- Part 3b: TOML scanner ---------------------------------------------
+
+    /// TEST FIXTURE ONLY: a temporary config file that deletes itself on drop
+    /// (also when a test fails), so test runs leave no files behind.
+    struct TemporaryTomlFileForTests {
+        /// Absolute path of the temporary file (for removal).
+        temporary_file_path: std::path::PathBuf,
+        /// The same path, validated, for scanner calls.
+        temporary_config_file_path: ConfigFilePath,
+    }
+
+    impl TemporaryTomlFileForTests {
+        /// Writes `file_contents` to a per-process, per-test file in the OS
+        /// temp dir.
+        fn create_temporary_toml_file_for_tests(
+            unique_file_stem: &str,
+            file_contents: &str,
+        ) -> Self {
+            let temporary_file_path = std::env::temp_dir().join(format!(
+                "ppt_test_{}_{}.toml",
+                std::process::id(),
+                unique_file_stem
+            ));
+            std::fs::write(&temporary_file_path, file_contents).unwrap();
+            let temporary_config_file_path =
+                ConfigFilePath::parse_absolute_config_path(temporary_file_path.to_str().unwrap())
+                    .unwrap();
+            TemporaryTomlFileForTests {
+                temporary_file_path,
+                temporary_config_file_path,
+            }
+        }
+    }
+
+    impl Drop for TemporaryTomlFileForTests {
+        fn drop(&mut self) {
+            if let Err(removal_error) = std::fs::remove_file(&self.temporary_file_path) {
+                eprintln!(
+                    "test cleanup: could not remove temp file: {}",
+                    removal_error
+                );
+            }
+        }
+    }
+
+    /// TEST HELPER: scans one key and returns the value as an owned String.
+    fn scan_toml_value_text_for_tests<const BUFFER_BYTES: usize>(
+        config_file_path: &ConfigFilePath,
+        target_key: &str,
+    ) -> Result<String, TunnelError> {
+        let scanned = read_single_line_string_field_from_toml_no_heap::<BUFFER_BYTES>(
+            config_file_path,
+            target_key,
+        )?;
+        Ok(String::from_utf8(scanned.get_scanned_value_bytes()?.to_vec()).unwrap())
+    }
+
+    const SCANNER_FIXTURE_TOML_FOR_TESTS: &str = "\
+    # Shared tunnel config (test fixture)
+    [ignored_section]
+       alice_ip4 = \"192.168.1.10\"     # quoted, trailing comment
+    alice_port=40001                     # bare, no spaces, trailing comment
+    alice_salt_1 = 0x0F1E2D3C
+    alice_salt_10 = 0xAAAA0010
+    # alice_val = 0x99  (commented-out line must not match)
+    alice_val = 0x44\r
+    bob_port = \"\"
+    bob_ip4 =
+    carol_val = 7";
+
+    #[test]
+    fn ppt_read_single_line_string_field_from_toml_no_heap_finds_supported_forms() {
+        let fixture = TemporaryTomlFileForTests::create_temporary_toml_file_for_tests(
+            "supported_forms",
+            SCANNER_FIXTURE_TOML_FOR_TESTS,
+        );
+        let path = &fixture.temporary_config_file_path;
+        assert_eq!(
+            scan_toml_value_text_for_tests::<32>(path, "alice_ip4").unwrap(),
+            "192.168.1.10"
+        );
+        assert_eq!(
+            scan_toml_value_text_for_tests::<16>(path, "alice_port").unwrap(),
+            "40001"
+        );
+        // Prefix safety: salt_1 must not match the salt_10 line, and vice versa.
+        assert_eq!(
+            scan_toml_value_text_for_tests::<32>(path, "alice_salt_1").unwrap(),
+            "0x0F1E2D3C"
+        );
+        assert_eq!(
+            scan_toml_value_text_for_tests::<32>(path, "alice_salt_10").unwrap(),
+            "0xAAAA0010"
+        );
+        // Comment line skipped; CRLF handled.
+        assert_eq!(
+            scan_toml_value_text_for_tests::<16>(path, "alice_val").unwrap(),
+            "0x44"
+        );
+        // Empty quoted and empty bare values are returned empty (parsers reject later).
+        assert_eq!(
+            scan_toml_value_text_for_tests::<16>(path, "bob_port").unwrap(),
+            ""
+        );
+        assert_eq!(
+            scan_toml_value_text_for_tests::<16>(path, "bob_ip4").unwrap(),
+            ""
+        );
+        // Last line without trailing newline (v6 failed this).
+        assert_eq!(
+            scan_toml_value_text_for_tests::<16>(path, "carol_val").unwrap(),
+            "7"
+        );
+    }
+
+    #[test]
+    fn ppt_read_single_line_string_field_from_toml_no_heap_crosses_chunk_boundary() {
+        let mut contents = String::new();
+        for _ in 0..(TOML_SCANNER_READ_CHUNK_BYTES / 8 + 3) {
+            contents.push_str("# pad..\n"); // 8 bytes per line
+        }
+        contents.push_str("dave_port = 40404\n");
+        let fixture = TemporaryTomlFileForTests::create_temporary_toml_file_for_tests(
+            "chunk_boundary",
+            &contents,
+        );
+        assert_eq!(
+            scan_toml_value_text_for_tests::<16>(&fixture.temporary_config_file_path, "dave_port")
+                .unwrap(),
+            "40404"
+        );
+    }
+
+    #[test]
+    fn ppt_read_single_line_string_field_from_toml_no_heap_rejects_missing_key_with_code_134() {
+        let fixture = TemporaryTomlFileForTests::create_temporary_toml_file_for_tests(
+            "missing_key",
+            SCANNER_FIXTURE_TOML_FOR_TESTS,
+        );
+        let error =
+            scan_toml_value_text_for_tests::<16>(&fixture.temporary_config_file_path, "zed_port")
+                .unwrap_err();
+        assert_eq!(error, TunnelError::TomlFieldNotFound);
+        assert_eq!(error.code(), 134);
+    }
+
+    #[test]
+    fn ppt_read_single_line_string_field_from_toml_no_heap_rejects_long_value_with_code_135() {
+        let fixture = TemporaryTomlFileForTests::create_temporary_toml_file_for_tests(
+            "long_value",
+            "erin_ip4 = \"255.255.255.255\"\n",
+        );
+        let error =
+            scan_toml_value_text_for_tests::<8>(&fixture.temporary_config_file_path, "erin_ip4")
+                .unwrap_err();
+        assert_eq!(error, TunnelError::TomlValueExceedsOutputBuffer);
+        assert_eq!(error.code(), 135);
+    }
+
+    #[test]
+    fn ppt_read_single_line_string_field_from_toml_no_heap_rejects_unterminated_quote_with_code_136()
+     {
+        let fixture = TemporaryTomlFileForTests::create_temporary_toml_file_for_tests(
+            "unterminated",
+            "fay_ip4 = \"1.2.3.4",
+        );
+        let error =
+            scan_toml_value_text_for_tests::<32>(&fixture.temporary_config_file_path, "fay_ip4")
+                .unwrap_err();
+        assert_eq!(error, TunnelError::TomlValueUnterminatedAtEof);
+        assert_eq!(error.code(), 136);
+    }
+
+    #[test]
+    fn ppt_read_single_line_string_field_from_toml_no_heap_rejects_quoted_line_break_with_code_139()
+    {
+        let fixture = TemporaryTomlFileForTests::create_temporary_toml_file_for_tests(
+            "quoted_line_break",
+            "gus_ip4 = \"1.2.\n3.4\"\n",
+        );
+        let error =
+            scan_toml_value_text_for_tests::<32>(&fixture.temporary_config_file_path, "gus_ip4")
+                .unwrap_err();
+        assert_eq!(error, TunnelError::TomlQuotedValueContainsLineBreak);
+        assert_eq!(error.code(), 139);
+    }
+
+    #[test]
+    fn ppt_read_single_line_string_field_from_toml_no_heap_rejects_text_after_value_with_code_140()
+    {
+        let fixture = TemporaryTomlFileForTests::create_temporary_toml_file_for_tests(
+            "text_after_value",
+            "hal_port = 40001 junk\nhal_ip4 = \"1.2.3.4\" junk\n",
+        );
+        for key in ["hal_port", "hal_ip4"] {
+            let error =
+                scan_toml_value_text_for_tests::<32>(&fixture.temporary_config_file_path, key)
+                    .unwrap_err();
+            assert_eq!(
+                error,
+                TunnelError::TomlUnexpectedTextAfterValue,
+                "key {}",
+                key
+            );
+            assert_eq!(error.code(), 140);
+        }
+    }
+
+    #[test]
+    fn ppt_read_single_line_string_field_from_toml_no_heap_rejects_empty_key_with_code_130() {
+        let fixture =
+            TemporaryTomlFileForTests::create_temporary_toml_file_for_tests("empty_key", "a = 1\n");
+        let error = scan_toml_value_text_for_tests::<16>(&fixture.temporary_config_file_path, "")
+            .unwrap_err();
+        assert_eq!(error, TunnelError::TomlEmptyKey);
+        assert_eq!(error.code(), 130);
+    }
+
+    #[test]
+    fn ppt_read_single_line_string_field_from_toml_no_heap_rejects_zero_buffer_with_code_131() {
+        let fixture = TemporaryTomlFileForTests::create_temporary_toml_file_for_tests(
+            "zero_buffer",
+            "a = 1\n",
+        );
+        let error = scan_toml_value_text_for_tests::<0>(&fixture.temporary_config_file_path, "a")
+            .unwrap_err();
+        assert_eq!(error, TunnelError::TomlOutputBufferZeroSized);
+        assert_eq!(error.code(), 131);
+    }
+
+    #[test]
+    fn ppt_read_single_line_string_field_from_toml_no_heap_rejects_missing_file_with_code_132() {
+        let missing_path =
+            ConfigFilePath::parse_absolute_config_path("/nonexistent_ppt_dir/never_tunnel.toml")
+                .unwrap();
+        let error = scan_toml_value_text_for_tests::<16>(&missing_path, "alice_port").unwrap_err();
+        assert_eq!(error, TunnelError::TomlFileOpenFailed);
+        assert_eq!(error.code(), 132);
+    }
+
+    #[test]
+    fn ppt_parse_absolute_config_path_rejects_relative_with_code_121() {
+        for bad in ["", "tunnel.toml", "./tunnel.toml", "~/tunnel.toml"] {
+            let error = ConfigFilePath::parse_absolute_config_path(bad).unwrap_err();
+            assert_eq!(error, TunnelError::ConfigPathNotAbsolute, "input {:?}", bad);
+            assert_eq!(error.code(), 121);
+        }
+    }
+
+    #[test]
+    fn ppt_parse_absolute_config_path_rejects_too_long_with_code_119() {
+        let too_long = format!("/{}", "p".repeat(CONFIG_PATH_MAX_BYTES));
+        let error = ConfigFilePath::parse_absolute_config_path(&too_long).unwrap_err();
+        assert_eq!(error, TunnelError::ConfigPathTooLong);
+        assert_eq!(error.code(), 119);
+    }
+
+    // ----- Part 4: configuration loading -------------------------------------
+
+    /// TEST FIXTURE ONLY. Salt n (1-based) = n * 0x0101_0101, in mixed
+    /// notations. Salt 2 is decimal on purpose; salt 11 is lowercase hex.
+    /// Never a default key.
+    const FIXTURE_SALT_VALUE_TEXTS_FOR_TESTS: [&str; SALT_COUNT] = [
+        "0x01010101",
+        "33686018",
+        "0x03030303",
+        "0x04040404",
+        "0x05050505",
+        "0x06060606",
+        "0x07070707",
+        "0x08080808",
+        "0x09090909",
+        "0x0A0A0A0A",
+        "0x0b0b0b0b",
+        "0x0C0C0C0C",
+        "0x0D0D0D0D",
+        "0x0E0E0E0E",
+        "0x0F0F0F0F",
+        "0x10101010",
+    ];
+
+    /// TEST HELPER: one identity's config block, in template order. Salt
+    /// texts are inserted raw (so tests can inject quotes or bad digits).
+    fn build_identity_toml_text_for_tests(
+        identity_name_text: &str,
+        ipv4_text: &str,
+        port_text: &str,
+        salt_value_texts: &[&str; SALT_COUNT],
+        validation_text: &str,
+    ) -> String {
+        let mut toml_text = format!(
+            "# fixture identity {name}\n{name}_ip4 = \"{ip}\"\n{name}_port = {port}\n",
+            name = identity_name_text,
+            ip = ipv4_text,
+            port = port_text
+        );
+        for (salt_index, salt_text) in salt_value_texts.iter().enumerate() {
+            toml_text.push_str(&format!(
+                "{}_salt_{} = {}\n",
+                identity_name_text,
+                salt_index + 1,
+                salt_text
+            ));
+        }
+        toml_text.push_str(&format!(
+            "{}_val = {}\n",
+            identity_name_text, validation_text
+        ));
+        toml_text
+    }
+
+    /// TEST HELPER: writes `toml_text` to a temp file and loads one identity.
+    fn load_fixture_identity_for_tests(
+        unique_file_stem: &str,
+        toml_text: &str,
+        identity_name_text: &str,
+    ) -> Result<IdentityRecord, TunnelError> {
+        let fixture = TemporaryTomlFileForTests::create_temporary_toml_file_for_tests(
+            unique_file_stem,
+            toml_text,
+        );
+        let identity_name = IdentityName::parse_identity_name(identity_name_text).unwrap();
+        load_identity_record_from_toml(&fixture.temporary_config_file_path, &identity_name)
+    }
+
+    #[test]
+    fn ppt_build_identity_toml_key_builds_expected_keys() {
+        let alice = IdentityName::parse_identity_name("alice").unwrap();
+        let cases = [
+            (IdentityTomlField::Ipv4AddressField, "alice_ip4"),
+            (IdentityTomlField::PortField, "alice_port"),
+            (IdentityTomlField::ValidationByteField, "alice_val"),
+            (
+                IdentityTomlField::SaltField { salt_toml_index: 1 },
+                "alice_salt_1",
+            ),
+            (
+                IdentityTomlField::SaltField { salt_toml_index: 9 },
+                "alice_salt_9",
+            ),
+            (
+                IdentityTomlField::SaltField {
+                    salt_toml_index: 10,
+                },
+                "alice_salt_10",
+            ),
+            (
+                IdentityTomlField::SaltField {
+                    salt_toml_index: 16,
+                },
+                "alice_salt_16",
+            ),
+        ];
+        for (toml_field, expected_key) in cases {
+            let built = build_identity_toml_key(&alice, toml_field).unwrap();
+            assert_eq!(built.get_toml_key_str().unwrap(), expected_key);
+        }
+    }
+
+    #[test]
+    fn ppt_build_identity_toml_key_fits_longest_name_and_suffix() {
+        let longest_name_text = "n".repeat(IDENTITY_NAME_MAX_BYTES);
+        let longest_name = IdentityName::parse_identity_name(&longest_name_text).unwrap();
+        let built = build_identity_toml_key(
+            &longest_name,
+            IdentityTomlField::SaltField {
+                salt_toml_index: SALT_TOML_INDEX_LAST,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            built.get_toml_key_str().unwrap(),
+            format!("{}_salt_{}", longest_name_text, SALT_TOML_INDEX_LAST)
+        );
+    }
+
+    #[test]
+    fn ppt_build_identity_toml_key_rejects_salt_index_out_of_range_with_code_107() {
+        let alice = IdentityName::parse_identity_name("alice").unwrap();
+        for bad_index in [0usize, SALT_TOML_INDEX_LAST + 1, 99, usize::MAX] {
+            let error = build_identity_toml_key(
+                &alice,
+                IdentityTomlField::SaltField {
+                    salt_toml_index: bad_index,
+                },
+            )
+            .unwrap_err();
+            assert_eq!(
+                error,
+                TunnelError::ConfigSaltIndexOutOfRange,
+                "index {}",
+                bad_index
+            );
+            assert_eq!(error.code(), 107);
+        }
+    }
+
+    #[test]
+    fn ppt_parse_config_u32_value_bytes_accepts_valid_forms() {
+        let cases: [(&str, u32); 9] = [
+            ("0", 0),
+            ("7", 7),
+            ("4294967295", u32::MAX),
+            ("0x0", 0),
+            ("0xFFFFFFFF", u32::MAX),
+            ("0XfF", 0xFF),
+            ("0x00000044", 0x44),
+            ("0x0F1E2D3C", 0x0F1E_2D3C),
+            ("33686018", 0x0202_0202),
+        ];
+        for (text, expected) in cases {
+            assert_eq!(
+                parse_config_u32_value_bytes(text.as_bytes()).unwrap(),
+                expected,
+                "{:?}",
+                text
+            );
+        }
+    }
+
+    #[test]
+    fn ppt_parse_config_u32_value_bytes_rejects_empty_with_code_109() {
+        for bad in ["", "0x", "0X"] {
+            let error = parse_config_u32_value_bytes(bad.as_bytes()).unwrap_err();
+            assert_eq!(error, TunnelError::ConfigU32ValueEmpty, "input {:?}", bad);
+            assert_eq!(error.code(), 109);
+        }
+    }
+
+    #[test]
+    fn ppt_parse_config_u32_value_bytes_rejects_invalid_digit_with_code_110() {
+        for bad in [
+            "-1",
+            "+1",
+            " 1",
+            "1 ",
+            "007",
+            "00",
+            "1_000",
+            "0x1_0",
+            "12a",
+            "0xG",
+            "0b101",
+            "0x-1",
+            "é",
+            "0x\u{0663}",
+        ] {
+            let error = parse_config_u32_value_bytes(bad.as_bytes()).unwrap_err();
+            assert_eq!(
+                error,
+                TunnelError::ConfigU32ValueInvalidDigit,
+                "input {:?}",
+                bad
+            );
+            assert_eq!(error.code(), 110);
+        }
+    }
+
+    #[test]
+    fn ppt_parse_config_u32_value_bytes_rejects_overflow_with_code_111() {
+        for bad in ["4294967296", "99999999999", "0x100000000", "0x1FFFFFFFF"] {
+            let error = parse_config_u32_value_bytes(bad.as_bytes()).unwrap_err();
+            assert_eq!(
+                error,
+                TunnelError::ConfigU32ValueOverflow,
+                "input {:?}",
+                bad
+            );
+            assert_eq!(error.code(), 111);
+        }
+    }
+
+    #[test]
+    fn ppt_load_identity_record_from_toml_round_trips_all_fields() {
+        let toml_text = build_identity_toml_text_for_tests(
+            "alice",
+            "192.168.1.10",
+            "40001",
+            &FIXTURE_SALT_VALUE_TEXTS_FOR_TESTS,
+            "0x44",
+        );
+        let record =
+            load_fixture_identity_for_tests("load_round_trip", &toml_text, "alice").unwrap();
+        assert_eq!(
+            record
+                .borrow_record_endpoint()
+                .get_socket_address_v4()
+                .unwrap(),
+            "192.168.1.10:40001".parse().unwrap()
+        );
+        assert_eq!(
+            record
+                .borrow_record_key_set()
+                .get_expected_validation_byte()
+                .unwrap(),
+            0x44
+        );
+        assert_eq!(
+            record
+                .borrow_record_identity_name()
+                .get_identity_name_str()
+                .unwrap(),
+            "alice"
+        );
+        // Order check: salt_n == n * 0x0101_0101, group 1 = salts 1..=8, group 2 = 9..=16.
+        let (table_1_group, table_2_group) = record
+            .borrow_record_key_set()
+            .get_key_schedule_salt_groups()
+            .unwrap();
+        for group_index in 0..SALT_GROUP_SIZE {
+            assert_eq!(
+                table_1_group[group_index],
+                (group_index as u32 + 1) * 0x0101_0101
+            );
+            assert_eq!(
+                table_2_group[group_index],
+                (group_index as u32 + 1 + SALT_GROUP_SIZE as u32) * 0x0101_0101
+            );
+        }
+    }
+
+    #[test]
+    fn ppt_load_identity_record_from_toml_selects_identity_by_exact_name() {
+        // "alice_north" precedes "alice" and shares its prefix; it must not be selected.
+        let mut toml_text = build_identity_toml_text_for_tests(
+            "alice_north",
+            "10.0.0.2",
+            "40002",
+            &FIXTURE_SALT_VALUE_TEXTS_FOR_TESTS,
+            "0x22",
+        );
+        toml_text.push_str(&build_identity_toml_text_for_tests(
+            "alice",
+            "10.0.0.1",
+            "40001",
+            &FIXTURE_SALT_VALUE_TEXTS_FOR_TESTS,
+            "0x11",
+        ));
+        let record =
+            load_fixture_identity_for_tests("load_exact_name", &toml_text, "alice").unwrap();
+        assert_eq!(
+            record
+                .borrow_record_endpoint()
+                .get_socket_address_v4()
+                .unwrap(),
+            "10.0.0.1:40001".parse().unwrap()
+        );
+        assert_eq!(
+            record
+                .borrow_record_key_set()
+                .get_expected_validation_byte()
+                .unwrap(),
+            0x11
+        );
+    }
+
+    #[test]
+    fn ppt_load_identity_record_from_toml_rejects_missing_salt_with_code_134() {
+        // Removing salt_1 while salt_10..=16 remain checks prefix safety end to end.
+        let full_text = build_identity_toml_text_for_tests(
+            "alice",
+            "127.0.0.1",
+            "40001",
+            &FIXTURE_SALT_VALUE_TEXTS_FOR_TESTS,
+            "0x44",
+        );
+        for (stem, removed_prefix) in [
+            ("missing_salt_1", "alice_salt_1 "),
+            ("missing_salt_9", "alice_salt_9 "),
+        ] {
+            let reduced_text: String = full_text
+                .lines()
+                .filter(|line| !line.starts_with(removed_prefix))
+                .map(|line| format!("{}\n", line))
+                .collect();
+            let error = load_fixture_identity_for_tests(stem, &reduced_text, "alice")
+                .err()
+                .unwrap();
+            assert_eq!(error, TunnelError::TomlFieldNotFound, "case {}", stem);
+            assert_eq!(error.code(), 134);
+        }
+    }
+
+    #[test]
+    fn ppt_load_identity_record_from_toml_propagates_root_cause_codes() {
+        let mut salt_bad_digit = FIXTURE_SALT_VALUE_TEXTS_FOR_TESTS;
+        salt_bad_digit[4] = "0xZZ";
+        let mut salt_overflow = FIXTURE_SALT_VALUE_TEXTS_FOR_TESTS;
+        salt_overflow[15] = "4294967296";
+        let mut salt_empty = FIXTURE_SALT_VALUE_TEXTS_FOR_TESTS;
+        salt_empty[0] = "\"\"";
+        let salt_all_zero = ["0"; SALT_COUNT];
+        let fixture_salts = FIXTURE_SALT_VALUE_TEXTS_FOR_TESTS;
+
+        let cases = [
+            (
+                "rc_ip_leading_zero",
+                "010.0.0.1",
+                "40001",
+                fixture_salts,
+                "0x44",
+                TunnelError::ConfigIpv4OctetLeadingZero,
+            ),
+            (
+                "rc_ip_three_octets",
+                "10.0.1",
+                "40001",
+                fixture_salts,
+                "0x44",
+                TunnelError::ConfigIpv4WrongOctetCount,
+            ),
+            (
+                "rc_port_zero",
+                "127.0.0.1",
+                "0",
+                fixture_salts,
+                "0x44",
+                TunnelError::ConfigInvalidPort,
+            ),
+            (
+                "rc_val_256",
+                "127.0.0.1",
+                "40001",
+                fixture_salts,
+                "256",
+                TunnelError::ConfigValidationByteOutOfRange,
+            ),
+            (
+                "rc_val_signed",
+                "127.0.0.1",
+                "40001",
+                fixture_salts,
+                "-1",
+                TunnelError::ConfigU32ValueInvalidDigit,
+            ),
+            (
+                "rc_salt_digit",
+                "127.0.0.1",
+                "40001",
+                salt_bad_digit,
+                "0x44",
+                TunnelError::ConfigU32ValueInvalidDigit,
+            ),
+            (
+                "rc_salt_overflow",
+                "127.0.0.1",
+                "40001",
+                salt_overflow,
+                "0x44",
+                TunnelError::ConfigU32ValueOverflow,
+            ),
+            (
+                "rc_salt_empty",
+                "127.0.0.1",
+                "40001",
+                salt_empty,
+                "0x44",
+                TunnelError::ConfigU32ValueEmpty,
+            ),
+            (
+                "rc_salt_all_zero",
+                "127.0.0.1",
+                "40001",
+                salt_all_zero,
+                "0x44",
+                TunnelError::ConfigSaltSetAllZero,
+            ),
+        ];
+        for (stem, ipv4_text, port_text, salt_texts, validation_text, expected_error) in
+            cases.iter()
+        {
+            let toml_text = build_identity_toml_text_for_tests(
+                "alice",
+                ipv4_text,
+                port_text,
+                salt_texts,
+                validation_text,
+            );
+            let error = load_fixture_identity_for_tests(stem, &toml_text, "alice")
+                .err()
+                .unwrap();
+            assert_eq!(error, *expected_error, "case {}", stem);
+        }
+    }
+
+    #[test]
+    fn ppt_load_identity_record_from_toml_rejects_non_utf8_value_with_code_103() {
+        // The IPv4 field is read first, so a file holding only that line suffices.
+        let fixture =
+            TemporaryTomlFileForTests::create_temporary_toml_file_for_tests("non_utf8_ip", "");
+        std::fs::write(&fixture.temporary_file_path, b"zed_ip4 = 1.2.3.\xFF\n").unwrap();
+        let identity_name = IdentityName::parse_identity_name("zed").unwrap();
+        let error =
+            load_identity_record_from_toml(&fixture.temporary_config_file_path, &identity_name)
+                .err()
+                .unwrap();
+        assert_eq!(error, TunnelError::ConfigInvalidToml);
+        assert_eq!(error.code(), 103);
+    }
+
+    #[test]
+    fn ppt_build_default_config_path_from_executable_directory_joins_dir_and_file_name() {
+        let executable_directory = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let expected_path = if executable_directory.ends_with('/') {
+            format!("{}{}", executable_directory, CONFIG_FILE_NAME)
+        } else {
+            format!("{}/{}", executable_directory, CONFIG_FILE_NAME)
+        };
+        let result = build_default_config_path_from_executable_directory();
+        if expected_path.len() <= CONFIG_PATH_MAX_BYTES {
+            assert_eq!(
+                result.unwrap().get_config_path_str().unwrap(),
+                expected_path
+            );
+        } else {
+            // Very deep checkout: the over-long path must be an error, never truncated.
+            assert_eq!(result.unwrap_err(), TunnelError::ConfigExePathFailed);
+        }
+    }
+}
