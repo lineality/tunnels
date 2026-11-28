@@ -8,6 +8,14 @@
 //! - `ramen_tui`: `ratatui` + `crossterm` vertical Soba-ya TUI frontend,
 //!   `--help`, interactive `--setup` wizard, and UDP thread wiring.
 
+/*
+To Permit the UDP port on each laptop's firewall
+(for example, `sudo ufw allow 41001/udp` on `cat` and
+`sudo ufw allow 41004/udp` on `alice`) and launch both sides.
+Have both sides send a message within a few seconds of each
+other so both stateful IPv6 firewalls open the return path.
+*/
+
 #![forbid(unsafe_code)]
 #![cfg_attr(
     not(test),

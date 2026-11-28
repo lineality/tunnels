@@ -18,7 +18,7 @@
 
 use std::fs::{self, File, OpenOptions, ReadDir};
 use std::io::{ErrorKind, Read, Write};
-use std::net::SocketAddrV4;
+use std::net::SocketAddr;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -91,6 +91,7 @@ const RAMEN_MAX_SYNCHRONOUS_PRUNE_STEPS: u32 = 64;
 
 const RAMEN_ENTROPY_SOURCE_PATH: &str = "/dev/urandom";
 pub const RAMEN_DEFAULT_CONFIG_FILE_NAME: &str = "ramen.toml";
+pub const RAMEN_ERROR_LOG_FILE_NAME: &str = "ramen_error.log";
 pub const RAMEN_PROFILES_DIR_NAME: &str = "profiles";
 pub const RAMEN_LOCAL_USERS_DIR_NAME: &str = "local_users";
 pub const RAMEN_REMOTE_COLLAB_DIR_NAME: &str = "remote_collab";
@@ -186,7 +187,6 @@ const _: () = {
 pub enum RamenError {
     SocketBindFailed = 1,
     SocketCloneFailed = 2,
-    #[allow(dead_code)]
     SocketReadFailed = 3,
     SocketWriteFailed = 4,
     SocketSendIncomplete = 5,
@@ -231,6 +231,9 @@ pub enum RamenError {
     ProfileDirectoryReadFailed = 121,
     ProfileSelectionInvalid = 122,
     ConfigPeerIpCannotBeUnspecified = 123,
+    ConfigIpTypeInvalid = 124,
+    ConfigIpv6InvalidFormat = 125,
+    ConfigMixedIpFamiliesNotAllowed = 126,
 
     TomlEmptyKey = 130,
     TomlOutputBufferZeroSized = 131,
@@ -279,6 +282,7 @@ pub enum RamenError {
     ChannelSendFailed = 305,
     SetupStdinReadFailed = 306,
     SetupStdoutWriteFailed = 307,
+    ErrorLogWriteFailed = 308,
 
     InternalErrorCodeRenderFailed = 400,
     InternalPortIntegrityFailed = 401,
@@ -291,6 +295,7 @@ pub enum RamenError {
     InternalPeerRosterFull = 408,
     InternalTomlKeyBuildFailed = 409,
     InternalPoly1305ArithmeticFailed = 410,
+    InternalIpAddressIntegrityFailed = 411,
 }
 
 impl RamenError {
@@ -347,6 +352,9 @@ impl RamenError {
             | RamenError::ProfileDirectoryReadFailed
             | RamenError::ProfileSelectionInvalid
             | RamenError::ConfigPeerIpCannotBeUnspecified
+            | RamenError::ConfigIpTypeInvalid
+            | RamenError::ConfigIpv6InvalidFormat
+            | RamenError::ConfigMixedIpFamiliesNotAllowed
             | RamenError::TomlEmptyKey
             | RamenError::TomlOutputBufferZeroSized
             | RamenError::TomlFileOpenFailed
@@ -385,6 +393,7 @@ impl RamenError {
             | RamenError::ChannelSendFailed
             | RamenError::SetupStdinReadFailed
             | RamenError::SetupStdoutWriteFailed
+            | RamenError::ErrorLogWriteFailed
             | RamenError::InternalErrorCodeRenderFailed
             | RamenError::InternalPortIntegrityFailed
             | RamenError::InternalIpv4IntegrityFailed
@@ -395,7 +404,8 @@ impl RamenError {
             | RamenError::InternalPeerRosterIntegrityFailed
             | RamenError::InternalPeerRosterFull
             | RamenError::InternalTomlKeyBuildFailed
-            | RamenError::InternalPoly1305ArithmeticFailed => false,
+            | RamenError::InternalPoly1305ArithmeticFailed
+            | RamenError::InternalIpAddressIntegrityFailed => false,
         }
     }
 
@@ -441,7 +451,7 @@ impl RamenError {
     }
 }
 
-#[cfg(any(test, debug_assertions))]
+#[cfg(debug_assertions)]
 impl std::fmt::Display for RamenError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(formatter, "RMN-{}: {:?}", self.ramen_error_code(), self)
@@ -457,7 +467,36 @@ mod ramen_validated_types {
         RAMEN_ABSOLUTE_PATH_MAX_BYTES, RAMEN_COLLABORATOR_ID_MAX, RAMEN_COLLABORATOR_ID_MIN,
         RAMEN_IDENTITY_NAME_MAX_BYTES, RAMEN_INDEX_LOW6_MASK, RAMEN_MAX_PEERS, RamenError,
     };
-    use std::net::{Ipv4Addr, SocketAddrV4};
+
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+    /// Uniform IP protocol family selected for a `ramen.toml` profile (`ipv4` or `ipv6`).
+    #[cfg_attr(any(test, debug_assertions), derive(Debug))]
+    #[derive(Copy, Clone, PartialEq, Eq)]
+    #[repr(u8)]
+    pub enum RamenIpProtocolFamily {
+        Ipv4 = 4,
+        Ipv6 = 6,
+    }
+
+    impl RamenIpProtocolFamily {
+        /// Parses the `ip_type` field value (`"ipv4"` or `"ipv6"`) from `ramen.toml`.
+        pub fn parse_ip_type_text(ip_type_text: &str) -> Result<RamenIpProtocolFamily, RamenError> {
+            match ip_type_text {
+                "ipv4" => Ok(RamenIpProtocolFamily::Ipv4),
+                "ipv6" => Ok(RamenIpProtocolFamily::Ipv6),
+                _ => Err(RamenError::ConfigIpTypeInvalid),
+            }
+        }
+
+        /// Returns the canonical `ramen.toml` string value (`"ipv4"` or `"ipv6"`).
+        pub const fn read_ip_type_toml_str(self) -> &'static str {
+            match self {
+                RamenIpProtocolFamily::Ipv4 => "ipv4",
+                RamenIpProtocolFamily::Ipv6 => "ipv6",
+            }
+        }
+    }
 
     #[cfg_attr(any(test, debug_assertions), derive(Debug))]
     #[derive(Copy, Clone, PartialEq, Eq)]
@@ -911,30 +950,158 @@ mod ramen_validated_types {
         }
     }
 
+    /// Complement-rechecked IP address supporting both IPv4 and IPv6.
+    ///
+    /// Stored strictly as raw integer/byte-array fields (never as an `enum` or `IpAddr`)
+    /// so post-construction bitflips remain detectable inside `recheck_ip_address_integrity`.
+    #[cfg_attr(any(test, debug_assertions), derive(Debug))]
+    #[derive(Copy, Clone, PartialEq, Eq)]
+    pub struct RamenIpAddress {
+        ip_family_byte: u8,
+        ip_family_byte_complement: u8,
+        ip_octets: [u8; 16],
+        ip_octets_complement: [u8; 16],
+    }
+
+    impl RamenIpAddress {
+        /// Parses a strict dotted-quad IPv4 address into a validated `RamenIpAddress`.
+        pub fn parse_ipv4_dotted_quad_text(
+            address_text: &str,
+        ) -> Result<RamenIpAddress, RamenError> {
+            let v4 = RamenIpv4Address::parse_ipv4_dotted_quad_text(address_text)?;
+            let octets4: [u8; 4] = v4.read_ipv4_addr()?.octets();
+            let mut ip_octets: [u8; 16] = [0u8; 16];
+            for (dst, &src) in ip_octets.iter_mut().zip(octets4.iter()) {
+                *dst = src;
+            }
+            let mut ip_octets_complement: [u8; 16] = [0u8; 16];
+            for (cmp_slot, &b) in ip_octets_complement.iter_mut().zip(ip_octets.iter()) {
+                *cmp_slot = !b;
+            }
+            Ok(RamenIpAddress {
+                ip_family_byte: 4,
+                ip_family_byte_complement: !4u8,
+                ip_octets,
+                ip_octets_complement,
+            })
+        }
+
+        /// Parses a standard RFC 4291 / RFC 5952 IPv6 address (no brackets or `%zone` ID)
+        /// into a validated `RamenIpAddress`.
+        pub fn parse_ipv6_text(address_text: &str) -> Result<RamenIpAddress, RamenError> {
+            let bytes: &[u8] = address_text.as_bytes();
+            if bytes.is_empty() || bytes.len() > 45 {
+                return Err(RamenError::ConfigIpv6InvalidFormat);
+            }
+            if !bytes
+                .iter()
+                .all(|&b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
+            {
+                return Err(RamenError::ConfigIpv6InvalidFormat);
+            }
+            let parsed_v6: Ipv6Addr = address_text
+                .parse::<Ipv6Addr>()
+                .map_err(|_| RamenError::ConfigIpv6InvalidFormat)?;
+            let ip_octets: [u8; 16] = parsed_v6.octets();
+            let mut ip_octets_complement: [u8; 16] = [0u8; 16];
+            for (cmp_slot, &b) in ip_octets_complement.iter_mut().zip(ip_octets.iter()) {
+                *cmp_slot = !b;
+            }
+            Ok(RamenIpAddress {
+                ip_family_byte: 6,
+                ip_family_byte_complement: !6u8,
+                ip_octets,
+                ip_octets_complement,
+            })
+        }
+
+        /// Parses an IP address according to the profile's uniform `RamenIpProtocolFamily`.
+        pub fn parse_ip_text_for_family(
+            ip_family: RamenIpProtocolFamily,
+            address_text: &str,
+        ) -> Result<RamenIpAddress, RamenError> {
+            match ip_family {
+                RamenIpProtocolFamily::Ipv4 => Self::parse_ipv4_dotted_quad_text(address_text),
+                RamenIpProtocolFamily::Ipv6 => Self::parse_ipv6_text(address_text),
+            }
+        }
+
+        pub fn recheck_ip_address_integrity(&self) -> Result<(), RamenError> {
+            let family_ok: bool = (self.ip_family_byte == !self.ip_family_byte_complement)
+                && (self.ip_family_byte == 4 || self.ip_family_byte == 6);
+            let octets_ok: bool = self
+                .ip_octets
+                .iter()
+                .zip(self.ip_octets_complement.iter())
+                .all(|(&b, &c)| b == !c);
+            let v4_tail_ok: bool = if self.ip_family_byte == 4 {
+                self.ip_octets.iter().skip(4).all(|&b| b == 0)
+            } else {
+                true
+            };
+            let intact: bool = family_ok && octets_ok && v4_tail_ok;
+            #[cfg(all(debug_assertions, not(test)))]
+            debug_assert!(
+                intact,
+                "RMN-{}: recheck_ip_address_integrity failed",
+                RamenError::InternalIpAddressIntegrityFailed.ramen_error_code()
+            );
+            if !intact {
+                return Err(RamenError::InternalIpAddressIntegrityFailed);
+            }
+            Ok(())
+        }
+
+        pub fn read_ip_protocol_family(&self) -> Result<RamenIpProtocolFamily, RamenError> {
+            self.recheck_ip_address_integrity()?;
+            match self.ip_family_byte {
+                4 => Ok(RamenIpProtocolFamily::Ipv4),
+                6 => Ok(RamenIpProtocolFamily::Ipv6),
+                _ => Err(RamenError::InternalIpAddressIntegrityFailed),
+            }
+        }
+
+        pub fn read_ip_addr(&self) -> Result<IpAddr, RamenError> {
+            self.recheck_ip_address_integrity()?;
+            match self.ip_family_byte {
+                4 => {
+                    let [b0, b1, b2, b3, ..] = self.ip_octets;
+                    Ok(IpAddr::V4(Ipv4Addr::new(b0, b1, b2, b3)))
+                }
+                6 => Ok(IpAddr::V6(Ipv6Addr::from(self.ip_octets))),
+                _ => Err(RamenError::InternalIpAddressIntegrityFailed),
+            }
+        }
+    }
+
     #[cfg_attr(any(test, debug_assertions), derive(Debug))]
     #[derive(Copy, Clone, PartialEq, Eq)]
     pub struct RamenEndpoint {
-        endpoint_ipv4: RamenIpv4Address,
+        endpoint_ip: RamenIpAddress,
         endpoint_port: RamenUdpPort,
     }
 
     impl RamenEndpoint {
         pub fn assemble_validated_endpoint(
-            endpoint_ipv4: RamenIpv4Address,
+            endpoint_ip: RamenIpAddress,
             endpoint_port: RamenUdpPort,
         ) -> Result<RamenEndpoint, RamenError> {
-            endpoint_ipv4.recheck_ipv4_address_integrity()?;
+            endpoint_ip.recheck_ip_address_integrity()?;
             endpoint_port.recheck_udp_port_integrity()?;
             Ok(RamenEndpoint {
-                endpoint_ipv4,
+                endpoint_ip,
                 endpoint_port,
             })
         }
 
-        pub fn read_endpoint_socket_addr_v4(&self) -> Result<SocketAddrV4, RamenError> {
-            let ip: Ipv4Addr = self.endpoint_ipv4.read_ipv4_addr()?;
+        pub fn read_endpoint_ip_family(&self) -> Result<RamenIpProtocolFamily, RamenError> {
+            self.endpoint_ip.read_ip_protocol_family()
+        }
+
+        pub fn read_endpoint_socket_addr(&self) -> Result<SocketAddr, RamenError> {
+            let ip: IpAddr = self.endpoint_ip.read_ip_addr()?;
             let port: u16 = self.endpoint_port.read_udp_port_u16()?;
-            Ok(SocketAddrV4::new(ip, port))
+            Ok(SocketAddr::new(ip, port))
         }
     }
 
@@ -953,9 +1120,8 @@ mod ramen_validated_types {
         /// the Ramen Internet OTP-UDP tunnel.
         ///
         /// Project-context invariants enforced here:
-        /// - A remote collaborator's destination IPv4 cannot be `0.0.0.0` (the wildcard
-        ///   bind address is valid only for `local_self_endpoint`, never as a remote UDP
-        ///   target on the Internet or LAN).
+        /// - A remote collaborator's destination IP cannot be unspecified (`0.0.0.0` or
+        ///   `::`); wildcard addresses are valid only for `local_self_endpoint`.
         /// - The outbound send pad directory and inbound receive pad directory must be
         ///   strictly distinct paths so two directions never draw from the same OTP keystream.
         pub fn assemble_validated_peer_record(
@@ -967,11 +1133,11 @@ mod ramen_validated_types {
         ) -> Result<RamenPeerConfigRecord, RamenError> {
             peer_name.recheck_identity_name_integrity()?;
             peer_collaborator_id.recheck_collaborator_id_integrity()?;
-            let peer_addr = peer_endpoint.read_endpoint_socket_addr_v4()?;
+            let peer_addr = peer_endpoint.read_endpoint_socket_addr()?;
             if peer_addr.ip().is_unspecified() {
                 #[cfg(debug_assertions)]
                 eprintln!(
-                    "RMN-{}: remote collaborator IPv4 cannot be 0.0.0.0 (must be a reachable remote IPv4)",
+                    "RMN-{}: remote collaborator IP cannot be unspecified (0.0.0.0 or ::)",
                     RamenError::ConfigPeerIpCannotBeUnspecified.ramen_error_code()
                 );
                 return Err(RamenError::ConfigPeerIpCannotBeUnspecified);
@@ -1131,6 +1297,9 @@ mod ramen_validated_types {
     }
 
     impl RamenAppConfig {
+        /// Assembles and validates the complete profile configuration, enforcing
+        /// a uniform IP protocol family (all IPv6 or all IPv4) across the local
+        /// endpoint and every configured collaborator.
         pub fn assemble_validated_app_config(
             local_self_name: RamenIdentityName,
             local_self_id: RamenCollaboratorId,
@@ -1139,7 +1308,8 @@ mod ramen_validated_types {
         ) -> Result<RamenAppConfig, RamenError> {
             local_self_name.recheck_identity_name_integrity()?;
             let self_id_u8: u8 = local_self_id.read_collaborator_id_u8()?;
-            let _addr = local_self_endpoint.read_endpoint_socket_addr_v4()?;
+            let _addr = local_self_endpoint.read_endpoint_socket_addr()?;
+            let local_family = local_self_endpoint.read_endpoint_ip_family()?;
             let peer_count: usize = remote_peer_roster.read_ramen_peer_count()?;
             if peer_count == 0 {
                 return Err(RamenError::ConfigPeerCountInvalid);
@@ -1152,6 +1322,9 @@ mod ramen_validated_types {
                     == self_id_u8
                 {
                     return Err(RamenError::ConfigDuplicateCollaboratorId);
+                }
+                if peer.borrow_peer_endpoint().read_endpoint_ip_family()? != local_family {
+                    return Err(RamenError::ConfigMixedIpFamiliesNotAllowed);
                 }
             }
             Ok(RamenAppConfig {
@@ -1173,6 +1346,10 @@ mod ramen_validated_types {
 
         pub fn borrow_local_self_endpoint(&self) -> &RamenEndpoint {
             &self.local_self_endpoint
+        }
+
+        pub fn read_local_ip_protocol_family(&self) -> Result<RamenIpProtocolFamily, RamenError> {
+            self.local_self_endpoint.read_endpoint_ip_family()
         }
 
         pub fn borrow_remote_peer_roster(&self) -> &RamenPeerRoster {
@@ -1220,6 +1397,15 @@ mod ramen_validated_types {
         }
 
         #[test]
+        fn rmn_read_ip_addr_catches_ipv6_bitflip_with_code_411() {
+            let mut corrupt = RamenIpAddress::parse_ipv6_text("2001:db8::1").unwrap();
+            corrupt.ip_octets[15] ^= 0x01;
+            let err = corrupt.read_ip_addr().unwrap_err();
+            assert_eq!(err, RamenError::InternalIpAddressIntegrityFailed);
+            assert_eq!(err.ramen_error_code(), 411);
+        }
+
+        #[test]
         fn rmn_read_pad_index_bytes_catches_bitflip_with_code_406() {
             let mut corrupt = RamenPadLineIndex::from_pad_index_bytes([0, 0, 1, 2]);
             corrupt.pad_index_bytes[3] ^= 0x04;
@@ -1232,7 +1418,8 @@ mod ramen_validated_types {
 
 pub use ramen_validated_types::{
     RamenAbsolutePath, RamenAppConfig, RamenCollaboratorId, RamenEndpoint, RamenIdentityName,
-    RamenIpv4Address, RamenPadLineIndex, RamenPeerConfigRecord, RamenPeerRoster, RamenUdpPort,
+    RamenIpAddress, RamenIpProtocolFamily, RamenPadLineIndex, RamenPeerConfigRecord,
+    RamenPeerRoster, RamenUdpPort,
 };
 
 // =============================================================================
@@ -1999,7 +2186,153 @@ fn build_peer_toml_key_in_buffer<'a>(
         .ok_or(RamenError::InternalTomlKeyBuildFailed)
 }
 
+/// Builds the default append-only error log path `<executable_parent>/ramen_error.log`.
+pub fn build_default_error_log_path() -> Result<RamenAbsolutePath, RamenError> {
+    let exe_parent = resolve_executable_parent_directory()?;
+    join_absolute_path_segments_no_heap(
+        exe_parent.read_absolute_path_str()?,
+        &[RAMEN_ERROR_LOG_FILE_NAME],
+    )
+}
+
+fn format_u64_decimal_no_heap<'a>(
+    value: u64,
+    digit_buffer: &'a mut [u8; 20],
+) -> Result<&'a str, RamenError> {
+    let mut remaining: u64 = value;
+    let mut write_start: usize = 20;
+    for _slot in 0..20 {
+        let digit_u64: u64 = match remaining.checked_rem(10) {
+            Some(d) => d,
+            None => return Err(RamenError::InternalErrorCodeRenderFailed),
+        };
+        remaining = match remaining.checked_div(10) {
+            Some(q) => q,
+            None => return Err(RamenError::InternalErrorCodeRenderFailed),
+        };
+        write_start = match write_start.checked_sub(1) {
+            Some(idx) => idx,
+            None => return Err(RamenError::InternalErrorCodeRenderFailed),
+        };
+        let digit_idx: usize =
+            usize::try_from(digit_u64).map_err(|_| RamenError::InternalErrorCodeRenderFailed)?;
+        let ascii_digit: u8 = match RAMEN_DECIMAL_DIGITS.get(digit_idx) {
+            Some(&b) => b,
+            None => return Err(RamenError::InternalErrorCodeRenderFailed),
+        };
+        match digit_buffer.get_mut(write_start) {
+            Some(slot) => *slot = ascii_digit,
+            None => return Err(RamenError::InternalErrorCodeRenderFailed),
+        }
+        if remaining == 0 {
+            break;
+        }
+    }
+    let slice: &[u8] = match digit_buffer.get(write_start..) {
+        Some(s) => s,
+        None => return Err(RamenError::InternalErrorCodeRenderFailed),
+    };
+    std::str::from_utf8(slice).map_err(|_| RamenError::InternalErrorCodeRenderFailed)
+}
+
+/// Appends one error entry to `ramen_error.log` without heap allocation.
+///
+/// - Production-release mode writes strictly `<unix_secs> RMN-<code>\n` (no personally
+///   identifiable information, no IP addresses, no paths).
+/// - Debug mode appends `_debug_context` on the same line for network troubleshooting
+///   while the raw terminal screen is active.
+/// - Refuses to open symlinks so a stray symlink in the executable directory cannot be
+///   overwritten.
+pub fn append_ramen_error_log_entry(
+    log_path: &RamenAbsolutePath,
+    error: RamenError,
+    _debug_context: &str,
+) -> Result<(), RamenError> {
+    let path_str: &str = log_path.read_absolute_path_str()?;
+    match fs::symlink_metadata(path_str) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(RamenError::ErrorLogWriteFailed);
+            }
+        }
+        Err(io_err) if io_err.kind() == ErrorKind::NotFound => {}
+        Err(_) => return Err(RamenError::ErrorLogWriteFailed),
+    }
+
+    let unix_secs: u64 = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut ts_buf: [u8; 20] = [0u8; 20];
+    let ts_str: &str = format_u64_decimal_no_heap(unix_secs, &mut ts_buf)?;
+    let mut code_buf: [u8; RAMEN_ERROR_CODE_MAX_DIGITS] = [0u8; RAMEN_ERROR_CODE_MAX_DIGITS];
+    let code_str: &str = error.render_ramen_error_code_decimal(&mut code_buf)?;
+
+    let mut line_buf: [u8; 256] = [0u8; 256];
+    let mut cursor: usize = append_stack_bytes_checked(
+        &mut line_buf,
+        0,
+        ts_str.as_bytes(),
+        RamenError::ErrorLogWriteFailed,
+    )?;
+    cursor = append_stack_bytes_checked(
+        &mut line_buf,
+        cursor,
+        b" RMN-",
+        RamenError::ErrorLogWriteFailed,
+    )?;
+    cursor = append_stack_bytes_checked(
+        &mut line_buf,
+        cursor,
+        code_str.as_bytes(),
+        RamenError::ErrorLogWriteFailed,
+    )?;
+
+    #[cfg(debug_assertions)]
+    if !_debug_context.is_empty()
+        && let Ok(next_c) =
+            append_stack_bytes_checked(&mut line_buf, cursor, b" ", RamenError::ErrorLogWriteFailed)
+    {
+        cursor = next_c;
+        for &b in _debug_context.as_bytes().iter() {
+            if cursor >= 255 {
+                break;
+            }
+            let safe_byte: u8 = if b == b'\r' || b == b'\n' { b' ' } else { b };
+            if let Some(slot) = line_buf.get_mut(cursor) {
+                *slot = safe_byte;
+                cursor = cursor.saturating_add(1);
+            } else {
+                break;
+            }
+        }
+    }
+
+    cursor = append_stack_bytes_checked(
+        &mut line_buf,
+        cursor,
+        b"\n",
+        RamenError::ErrorLogWriteFailed,
+    )?;
+    let line_slice: &[u8] = line_buf
+        .get(..cursor)
+        .ok_or(RamenError::ErrorLogWriteFailed)?;
+
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path_str)
+        .map_err(|_| RamenError::ErrorLogWriteFailed)?;
+    if file.write_all(line_slice).is_err() {
+        return Err(RamenError::ErrorLogWriteFailed);
+    }
+    Ok(())
+}
+
 /// Loads and validates `RamenAppConfig` from an absolute `ramen.toml` path.
+///
+/// Supports uniform `ip_type = "ipv6"` (reading `self_ip6` / `peer_N_ip6`) and
+/// `ip_type = "ipv4"` (reading `self_ip4` / `peer_N_ip4`; default if `ip_type` is omitted).
 ///
 /// Pad paths are derived canonically from the profile directory containing `ramen.toml`:
 /// - Send pad:    `<profile_dir>/<self_name>_to_<peer_name>_pad`
@@ -2016,6 +2349,18 @@ pub fn load_ramen_app_config_from_toml(
         .ok_or(RamenError::ConfigPathNotAbsolute)?;
     let profile_dir = RamenAbsolutePath::parse_absolute_path_text(profile_dir_str)?;
 
+    let ip_family: RamenIpProtocolFamily =
+        match scan_optional_unique_toml_field_no_heap::<16>(config_path, "ip_type")? {
+            Some(raw_type) => {
+                RamenIpProtocolFamily::parse_ip_type_text(raw_type.read_scanned_toml_str()?)?
+            }
+            None => RamenIpProtocolFamily::Ipv4,
+        };
+    let (self_ip_key, peer_ip_suffix): (&str, &[u8]) = match ip_family {
+        RamenIpProtocolFamily::Ipv4 => ("self_ip4", b"ip4"),
+        RamenIpProtocolFamily::Ipv6 => ("self_ip6", b"ip6"),
+    };
+
     let self_name_raw: ScannedTomlFieldValue<RAMEN_IDENTITY_NAME_MAX_BYTES> =
         scan_unique_toml_field_no_heap(config_path, "self_name")?;
     let self_name =
@@ -2027,10 +2372,10 @@ pub fn load_ramen_app_config_from_toml(
         self_id_raw.read_scanned_toml_str()?,
     )?;
 
-    let self_ip_raw: ScannedTomlFieldValue<32> =
-        scan_unique_toml_field_no_heap(config_path, "self_ip4")?;
+    let self_ip_raw: ScannedTomlFieldValue<64> =
+        scan_unique_toml_field_no_heap(config_path, self_ip_key)?;
     let self_ip =
-        RamenIpv4Address::parse_ipv4_dotted_quad_text(self_ip_raw.read_scanned_toml_str()?)?;
+        RamenIpAddress::parse_ip_text_for_family(ip_family, self_ip_raw.read_scanned_toml_str()?)?;
 
     let self_port_raw: ScannedTomlFieldValue<16> =
         scan_unique_toml_field_no_heap(config_path, "self_port")?;
@@ -2061,10 +2406,10 @@ pub fn load_ramen_app_config_from_toml(
             raw_id.read_scanned_toml_str()?,
         )?;
 
-        let k = build_peer_toml_key_in_buffer(peer_num, b"ip4", &mut key_buf)?;
-        let raw_ip: ScannedTomlFieldValue<32> = scan_unique_toml_field_no_heap(config_path, k)?;
+        let k = build_peer_toml_key_in_buffer(peer_num, peer_ip_suffix, &mut key_buf)?;
+        let raw_ip: ScannedTomlFieldValue<64> = scan_unique_toml_field_no_heap(config_path, k)?;
         let peer_ip =
-            RamenIpv4Address::parse_ipv4_dotted_quad_text(raw_ip.read_scanned_toml_str()?)?;
+            RamenIpAddress::parse_ip_text_for_family(ip_family, raw_ip.read_scanned_toml_str()?)?;
 
         let k = build_peer_toml_key_in_buffer(peer_num, b"port", &mut key_buf)?;
         let raw_port: ScannedTomlFieldValue<16> = scan_unique_toml_field_no_heap(config_path, k)?;
@@ -2118,13 +2463,19 @@ pub fn write_ramen_app_config_to_toml(
     let mut file = File::create(config_path.read_absolute_path_str()?)
         .map_err(|_| RamenError::TomlFileWriteFailed)?;
 
+    let ip_family: RamenIpProtocolFamily = app_config.read_local_ip_protocol_family()?;
+    let (self_ip_key, peer_ip_key_suffix): (&str, &str) = match ip_family {
+        RamenIpProtocolFamily::Ipv4 => ("self_ip4", "ip4"),
+        RamenIpProtocolFamily::Ipv6 => ("self_ip6", "ip6"),
+    };
+
     let self_name = app_config
         .borrow_local_self_name()
         .read_identity_name_str()?;
     let self_id = app_config.read_local_self_id()?.read_collaborator_id_u8()?;
-    let self_addr: SocketAddrV4 = app_config
+    let self_addr: SocketAddr = app_config
         .borrow_local_self_endpoint()
-        .read_endpoint_socket_addr_v4()?;
+        .read_endpoint_socket_addr()?;
     let roster = app_config.borrow_remote_peer_roster();
     let peer_count = roster.read_ramen_peer_count()?;
 
@@ -2134,13 +2485,16 @@ pub fn write_ramen_app_config_to_toml(
          # Pad directories are resolved canonically relative to this profile directory:\n\
          #   send pad:    <profile_dir>/{self_name}_to_<peer>_pad/\n\
          #   receive pad: <profile_dir>/remote_collab/<peer>/<peer>_to_{self_name}_pad/\n\
+         ip_type = \"{ip_type}\"\n\
          self_name = \"{self_name}\"\n\
          self_id = {self_id}\n\
-         self_ip4 = \"{self_ip}\"\n\
+         {self_ip_key} = \"{self_ip}\"\n\
          self_port = {self_port}\n\
          peer_count = {peer_count}\n",
+        ip_type = ip_family.read_ip_type_toml_str(),
         self_name = self_name,
         self_id = self_id,
+        self_ip_key = self_ip_key,
         self_ip = self_addr.ip(),
         self_port = self_addr.port(),
         peer_count = peer_count
@@ -2155,18 +2509,19 @@ pub fn write_ramen_app_config_to_toml(
             .checked_add(1)
             .ok_or(RamenError::TomlFileWriteFailed)?;
         let peer = roster.borrow_peer_record_at_slot(slot_idx)?;
-        let peer_addr = peer.borrow_peer_endpoint().read_endpoint_socket_addr_v4()?;
+        let peer_addr = peer.borrow_peer_endpoint().read_endpoint_socket_addr()?;
         if writeln!(
             file,
             "peer_{n}_name = \"{name}\"\n\
              peer_{n}_id = {id}\n\
-             peer_{n}_ip4 = \"{ip}\"\n\
+             peer_{n}_{ip_suffix} = \"{ip}\"\n\
              peer_{n}_port = {port}\n",
             n = peer_num,
             name = peer.borrow_peer_name().read_identity_name_str()?,
             id = peer
                 .read_peer_collaborator_id()?
                 .read_collaborator_id_u8()?,
+            ip_suffix = peer_ip_key_suffix,
             ip = peer_addr.ip(),
             port = peer_addr.port(),
         )
@@ -2403,8 +2758,8 @@ pub fn generate_ramen_otp_padset_with_share_copy(
     Ok(lines_created)
 }
 
-/// Copies a 4-byte padset directory tree iteratively (reusable library helper).
-#[allow(dead_code)]
+/// Copies a 4-byte padset directory tree iteratively (test-mode helper only; uses heap).
+#[cfg(test)]
 pub fn copy_ramen_otp_padset_directory(
     source_root: &RamenAbsolutePath,
     dest_root: &RamenAbsolutePath,
@@ -4026,7 +4381,7 @@ mod ramen_otp_tests {
             RamenIdentityName::parse_identity_name_text("bob").unwrap(),
             RamenCollaboratorId::parse_collaborator_id_u8(2).unwrap(),
             RamenEndpoint::assemble_validated_endpoint(
-                RamenIpv4Address::parse_ipv4_dotted_quad_text("127.0.0.1").unwrap(),
+                RamenIpAddress::parse_ipv4_dotted_quad_text("127.0.0.1").unwrap(),
                 RamenUdpPort::parse_udp_port_decimal_text("41002").unwrap(),
             )
             .unwrap(),
@@ -4040,7 +4395,7 @@ mod ramen_otp_tests {
             RamenIdentityName::parse_identity_name_text("alice").unwrap(),
             RamenCollaboratorId::parse_collaborator_id_u8(1).unwrap(),
             RamenEndpoint::assemble_validated_endpoint(
-                RamenIpv4Address::parse_ipv4_dotted_quad_text("127.0.0.1").unwrap(),
+                RamenIpAddress::parse_ipv4_dotted_quad_text("127.0.0.1").unwrap(),
                 RamenUdpPort::parse_udp_port_decimal_text("41001").unwrap(),
             )
             .unwrap(),
@@ -4317,7 +4672,7 @@ mod ramen_otp_tests {
             bob,
             RamenCollaboratorId::parse_collaborator_id_u8(2).unwrap(),
             RamenEndpoint::assemble_validated_endpoint(
-                RamenIpv4Address::parse_ipv4_dotted_quad_text("127.0.0.1").unwrap(),
+                RamenIpAddress::parse_ipv4_dotted_quad_text("127.0.0.1").unwrap(),
                 RamenUdpPort::parse_udp_port_decimal_text("41002").unwrap(),
             )
             .unwrap(),
@@ -4331,7 +4686,7 @@ mod ramen_otp_tests {
             alice,
             RamenCollaboratorId::parse_collaborator_id_u8(1).unwrap(),
             RamenEndpoint::assemble_validated_endpoint(
-                RamenIpv4Address::parse_ipv4_dotted_quad_text("127.0.0.1").unwrap(),
+                RamenIpAddress::parse_ipv4_dotted_quad_text("127.0.0.1").unwrap(),
                 RamenUdpPort::parse_udp_port_decimal_text("41001").unwrap(),
             )
             .unwrap(),
@@ -4463,6 +4818,130 @@ mod ramen_otp_tests {
             assert_eq!(err, RamenError::PadShareSymlinkDetected);
             assert_eq!(err.ramen_error_code(), 171);
             assert_eq!(fs::read(&outside_secret).unwrap(), b"DO_NOT_OVERWRITE");
+        }
+    }
+
+    #[test]
+    fn rmn_ipv6_toml_roundtrip_and_rejects_unspecified_peer_and_mixed_families() {
+        let tmp = TempDirGuardForTests::create_temp_dir("ipv6_roundtrip");
+        let cfg_file = tmp.dir_path.join("ramen.toml");
+        let cfg_abs =
+            RamenAbsolutePath::parse_absolute_path_text(cfg_file.to_str().unwrap()).unwrap();
+        let send_abs = RamenAbsolutePath::parse_absolute_path_text(
+            tmp.dir_path.join("alice_to_bob_pad").to_str().unwrap(),
+        )
+        .unwrap();
+        let recv_abs = RamenAbsolutePath::parse_absolute_path_text(
+            tmp.dir_path.join("bob_to_alice_pad").to_str().unwrap(),
+        )
+        .unwrap();
+
+        let bad_unspec = RamenPeerConfigRecord::assemble_validated_peer_record(
+            RamenIdentityName::parse_identity_name_text("bob").unwrap(),
+            RamenCollaboratorId::parse_collaborator_id_u8(2).unwrap(),
+            RamenEndpoint::assemble_validated_endpoint(
+                RamenIpAddress::parse_ipv6_text("::").unwrap(),
+                RamenUdpPort::parse_udp_port_decimal_text("41002").unwrap(),
+            )
+            .unwrap(),
+            send_abs.clone(),
+            recv_abs.clone(),
+        )
+        .unwrap_err();
+        assert_eq!(bad_unspec, RamenError::ConfigPeerIpCannotBeUnspecified);
+        assert_eq!(bad_unspec.ramen_error_code(), 123);
+
+        let peer = RamenPeerConfigRecord::assemble_validated_peer_record(
+            RamenIdentityName::parse_identity_name_text("bob").unwrap(),
+            RamenCollaboratorId::parse_collaborator_id_u8(2).unwrap(),
+            RamenEndpoint::assemble_validated_endpoint(
+                RamenIpAddress::parse_ipv6_text("2001:db8::2").unwrap(),
+                RamenUdpPort::parse_udp_port_decimal_text("41002").unwrap(),
+            )
+            .unwrap(),
+            send_abs,
+            recv_abs,
+        )
+        .unwrap();
+        let mut roster = RamenPeerRoster::create_empty_ramen_peer_roster();
+        roster.append_ramen_peer_record(peer).unwrap();
+
+        let mixed_err = RamenAppConfig::assemble_validated_app_config(
+            RamenIdentityName::parse_identity_name_text("alice").unwrap(),
+            RamenCollaboratorId::parse_collaborator_id_u8(1).unwrap(),
+            RamenEndpoint::assemble_validated_endpoint(
+                RamenIpAddress::parse_ipv4_dotted_quad_text("0.0.0.0").unwrap(),
+                RamenUdpPort::parse_udp_port_decimal_text("41001").unwrap(),
+            )
+            .unwrap(),
+            roster.clone(),
+        )
+        .unwrap_err();
+        assert_eq!(mixed_err, RamenError::ConfigMixedIpFamiliesNotAllowed);
+        assert_eq!(mixed_err.ramen_error_code(), 126);
+
+        let v6_cfg = RamenAppConfig::assemble_validated_app_config(
+            RamenIdentityName::parse_identity_name_text("alice").unwrap(),
+            RamenCollaboratorId::parse_collaborator_id_u8(1).unwrap(),
+            RamenEndpoint::assemble_validated_endpoint(
+                RamenIpAddress::parse_ipv6_text("::").unwrap(),
+                RamenUdpPort::parse_udp_port_decimal_text("41001").unwrap(),
+            )
+            .unwrap(),
+            roster,
+        )
+        .unwrap();
+
+        write_ramen_app_config_to_toml(&cfg_abs, &v6_cfg).unwrap();
+        let loaded = load_ramen_app_config_from_toml(&cfg_abs).unwrap();
+        assert_eq!(
+            loaded.read_local_ip_protocol_family().unwrap(),
+            RamenIpProtocolFamily::Ipv6
+        );
+        let loaded_peer = loaded
+            .borrow_remote_peer_roster()
+            .borrow_peer_record_at_slot(0)
+            .unwrap();
+        assert_eq!(
+            loaded_peer
+                .borrow_peer_endpoint()
+                .read_endpoint_socket_addr()
+                .unwrap()
+                .to_string(),
+            "[2001:db8::2]:41002"
+        );
+    }
+
+    #[test]
+    fn rmn_error_log_appends_terse_code_and_rejects_symlink() {
+        let tmp = TempDirGuardForTests::create_temp_dir("err_log");
+        let log_file = tmp.dir_path.join("ramen_error.log");
+        let log_abs =
+            RamenAbsolutePath::parse_absolute_path_text(log_file.to_str().unwrap()).unwrap();
+
+        append_ramen_error_log_entry(
+            &log_abs,
+            RamenError::PacketTimestampOutsideWindow,
+            "rx_drop",
+        )
+        .unwrap();
+        let content = fs::read_to_string(&log_file).unwrap();
+        assert!(content.contains("RMN-32"));
+
+        #[cfg(unix)]
+        {
+            let target = tmp.dir_path.join("do_not_touch.txt");
+            fs::write(&target, b"SAFE").unwrap();
+            let link_path = tmp.dir_path.join("link_log.log");
+            std::os::unix::fs::symlink(&target, &link_path).unwrap();
+            let link_abs =
+                RamenAbsolutePath::parse_absolute_path_text(link_path.to_str().unwrap()).unwrap();
+            let err =
+                append_ramen_error_log_entry(&link_abs, RamenError::SocketWriteFailed, "test")
+                    .unwrap_err();
+            assert_eq!(err, RamenError::ErrorLogWriteFailed);
+            assert_eq!(err.ramen_error_code(), 308);
+            assert_eq!(fs::read(&target).unwrap(), b"SAFE");
         }
     }
 }

@@ -24,20 +24,20 @@ use crate::ramen_tunnel::{
     RAMEN_SOCKET_RECV_BUFFER_BYTES, RAMEN_SOCKET_SEND_BACKOFF_MILLIS,
     RAMEN_SOCKET_SEND_MAX_ATTEMPTS, RamenAbsolutePath, RamenAppConfig, RamenCollaboratorId,
     RamenDeliveryBatch, RamenDiscoveredProfileList, RamenEndpoint, RamenError, RamenIdentityName,
-    RamenIpv4Address, RamenOutboundFrameMeta, RamenPadLineIndex, RamenPeerConfigRecord,
-    RamenPeerRoster, RamenPeerSessionState, RamenResetAction, RamenResetControlDirective,
-    RamenSessionDeliveryEvent, RamenTrafficLightState, RamenUdpPort, RamenUserProfileTarget,
-    authenticate_and_decode_ramen_packet, build_canonical_receive_pad_path,
-    build_canonical_send_pad_path, build_canonical_share_pad_path, build_profile_config_toml_path,
+    RamenIpAddress, RamenIpProtocolFamily, RamenOutboundFrameMeta, RamenPadLineIndex,
+    RamenPeerConfigRecord, RamenPeerRoster, RamenPeerSessionState, RamenResetAction,
+    RamenResetControlDirective, RamenSessionDeliveryEvent, RamenTrafficLightState, RamenUdpPort,
+    RamenUserProfileTarget, append_ramen_error_log_entry, authenticate_and_decode_ramen_packet,
+    build_canonical_receive_pad_path, build_canonical_send_pad_path,
+    build_canonical_share_pad_path, build_default_error_log_path, build_profile_config_toml_path,
     burn_authenticated_rx_pad_line_and_prune, consume_next_tx_pad_line_destructive,
     discover_local_user_profile_directories, encode_ramen_otp_packet,
-    find_first_available_ramen_pad_index, generate_ramen_otp_padset,
-    generate_ramen_otp_padset_with_share_copy, load_ramen_app_config_from_toml,
-    parse_ramen_packet_header_fail_fast, read_current_timestamp_mod_4096_secs,
-    read_rx_pad_line_nondestructive, resolve_current_working_directory,
-    resolve_executable_parent_directory, resolve_user_profile_argument,
-    securely_wipe_and_remove_profile_share_directory, split_next_utf8_packet_chunk,
-    write_ramen_app_config_to_toml,
+    find_first_available_ramen_pad_index, generate_ramen_otp_padset_with_share_copy,
+    load_ramen_app_config_from_toml, parse_ramen_packet_header_fail_fast,
+    read_current_timestamp_mod_4096_secs, read_rx_pad_line_nondestructive,
+    resolve_current_working_directory, resolve_executable_parent_directory,
+    resolve_user_profile_argument, securely_wipe_and_remove_profile_share_directory,
+    split_next_utf8_packet_chunk, write_ramen_app_config_to_toml,
 };
 
 use crossterm::{
@@ -55,7 +55,7 @@ use ratatui::{
 };
 use std::collections::VecDeque;
 use std::io::{self, Stdout, Write};
-use std::net::{SocketAddrV4, UdpSocket};
+use std::net::{SocketAddr, UdpSocket};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -82,6 +82,12 @@ const RAMEN_CHAR_REVEAL_INTERVAL_MILLIS: u64 = 250;
 
 /// Event loop poll tick in milliseconds.
 const RAMEN_EVENT_POLL_MILLIS: u64 = 33;
+
+/// Maximum terminal events drained per render tick (keeps typing and Input Method Editor bursts smooth).
+const RAMEN_MAX_EVENTS_PER_TICK: usize = 32;
+
+/// Maximum error-log entries appended during a single run (prevents unbounded disk growth).
+const RAMEN_ERROR_LOG_MAX_ENTRIES_PER_SESSION: u32 = 1_024;
 
 /// Socket read timeout in milliseconds so the RX thread checks shutdown cleanly.
 const RAMEN_RX_SOCKET_TIMEOUT_MILLIS: u64 = 100;
@@ -551,30 +557,49 @@ fn run_ramen_interactive_setup_wizard() -> Result<(), RamenError> {
     let self_id_str = prompt_setup_line("Your collaborator ID (1..=15)", "1")?;
     let self_id = RamenCollaboratorId::parse_collaborator_id_decimal_text(&self_id_str)?;
 
-    if writeln!(
-            out,
-            "\nNETWORK BINDING NOTE (Internet UDP Tunnel):\n\
-             - Use 0.0.0.0 (default) to listen on all local network interfaces (required for\n\
-               Internet UDP tunnels behind NAT/router port-forwarding, and for LAN).\n\
-             - Do NOT enter your router's public WAN IP here unless that IP is assigned\n\
-               directly to this machine's network interface (otherwise bind fails with AddrNotAvailable).\n\
-             - Use 127.0.0.1 only for same-machine loopback testing.\n"
-        )
-        .is_err()
-        {
-            return Err(RamenError::SetupStdoutWriteFailed);
+    let ip_type_str = prompt_setup_line("IP version for this profile (ipv6 / ipv4)", "ipv6")?;
+    let ip_family = RamenIpProtocolFamily::parse_ip_type_text(&ip_type_str)?;
+
+    match ip_family {
+        RamenIpProtocolFamily::Ipv6 => {
+            if writeln!(
+                out,
+                "\nNETWORK BINDING NOTE (Direct IPv6 UDP Tunnel):\n\
+                 - Use :: (default) to listen on all local IPv6 interfaces.\n\
+                 - Share your global IPv6 address (starts with 2... or 3..., NOT fe80:: link-local)\n\
+                   with your collaborators (check with `ip -6 addr show scope global`).\n\
+                 - Ensure your host and router firewalls allow inbound UDP on your chosen port.\n\
+                 - Use ::1 only for same-machine loopback testing.\n"
+            )
+            .is_err()
+            {
+                return Err(RamenError::SetupStdoutWriteFailed);
+            }
         }
+        RamenIpProtocolFamily::Ipv4 => {
+            if writeln!(
+                out,
+                "\nNETWORK BINDING NOTE (IPv4 UDP Tunnel):\n\
+                 - Use 0.0.0.0 (default) to listen on all local IPv4 interfaces.\n\
+                 - Do NOT enter your router's public Wide Area Network IP here unless assigned\n\
+                   directly to this machine's interface.\n\
+                 - Use 127.0.0.1 only for same-machine loopback testing.\n"
+            )
+            .is_err()
+            {
+                return Err(RamenError::SetupStdoutWriteFailed);
+            }
+        }
+    }
 
-    let self_ip_str = prompt_setup_line(
-        "Your local socket bind IPv4 (local, not WAN, use default)",
-        "0.0.0.0",
-    )?;
-    let self_ip = RamenIpv4Address::parse_ipv4_dotted_quad_text(&self_ip_str)?;
+    let (self_ip_prompt, self_ip_default) = match ip_family {
+        RamenIpProtocolFamily::Ipv6 => ("Your local socket bind IPv6", "::"),
+        RamenIpProtocolFamily::Ipv4 => ("Your local socket bind IPv4", "0.0.0.0"),
+    };
+    let self_ip_str = prompt_setup_line(self_ip_prompt, self_ip_default)?;
+    let self_ip = RamenIpAddress::parse_ip_text_for_family(ip_family, &self_ip_str)?;
 
-    let self_port_str = prompt_setup_line(
-        "Your local UDP port (forward this UDP port on your router for Internet peers)\n",
-        "41001",
-    )?;
+    let self_port_str = prompt_setup_line("Your local UDP port", "41001")?;
     let self_port = RamenUdpPort::parse_udp_port_decimal_text(&self_port_str)?;
     let self_endpoint = RamenEndpoint::assemble_validated_endpoint(self_ip, self_port)?;
 
@@ -600,11 +625,16 @@ fn run_ramen_interactive_setup_wizard() -> Result<(), RamenError> {
         let peer_id_str = prompt_setup_line("Collaborator ID (1..=15, unique)", &default_id_str)?;
         let peer_id = RamenCollaboratorId::parse_collaborator_id_decimal_text(&peer_id_str)?;
 
-        let peer_ip_str = prompt_setup_line(
-            "Collaborator remote IPv4 (their public Internet IP, VPN IP, or LAN IP)\n e.g. Their https://whatismyip.unc.edu/",
-            "",
-        )?;
-        let peer_ip = RamenIpv4Address::parse_ipv4_dotted_quad_text(&peer_ip_str)?;
+        let peer_ip_prompt = match ip_family {
+            RamenIpProtocolFamily::Ipv6 => {
+                "Collaborator remote global IPv6 (without brackets, for example 2001:db8::2)"
+            }
+            RamenIpProtocolFamily::Ipv4 => {
+                "Collaborator remote IPv4 (their public Internet IP, VPN IP, or LAN IP)"
+            }
+        };
+        let peer_ip_str = prompt_setup_line(peer_ip_prompt, "")?;
+        let peer_ip = RamenIpAddress::parse_ip_text_for_family(ip_family, &peer_ip_str)?;
 
         let suggested_port: usize = 41001usize.saturating_add(peer_idx);
         let default_port_str = format!("{}", suggested_port);
@@ -680,24 +710,6 @@ fn run_ramen_interactive_setup_wizard() -> Result<(), RamenError> {
         );
         if std::fs::create_dir_all(&recv_parent_dir).is_err() {
             return Err(RamenError::PadDirectoryCreateFailed);
-        }
-
-        let gen_recv = prompt_setup_line(
-            "Generate a local-testing RECEIVE pad too? (n = peer provides it; y = local testing)",
-            "n",
-        )?;
-        if gen_recv.eq_ignore_ascii_case("y") {
-            let recv_lines = generate_ramen_otp_padset(&recv_pad_path, bounds)?;
-            if writeln!(
-                out,
-                "  Created {} local-testing receive lines in {}.",
-                recv_lines,
-                recv_pad_path.read_absolute_path_str()?
-            )
-            .is_err()
-            {
-                return Err(RamenError::SetupStdoutWriteFailed);
-            }
         }
 
         share_handoff_notes.push((
@@ -1136,15 +1148,20 @@ fn run_ramen_boot_screen(guard: &mut RamenRawTerminalGuard) -> Result<(), RamenE
 // PART 6: UDP NETWORKING (DEDICATED RX THREAD + BOUNDED TX RETRY)
 // =============================================================================
 
-/// Raw 118-byte datagram handed from the RX socket thread to the TUI loop.
-struct RamenRawInboundDatagram {
-    datagram_bytes: [u8; RAMEN_PACKET_SIZE],
+/// Bounded event handed from the background UDP receive thread to the TUI thread.
+enum RamenRxThreadEvent {
+    Datagram {
+        datagram_bytes: [u8; RAMEN_PACKET_SIZE],
+        remote_addr: SocketAddr,
+    },
+    WrongLength,
+    SocketReadError,
 }
 
 /// Spawns the background UDP receive thread. Runs until `shutdown_flag` is set.
 fn spawn_ramen_udp_receive_thread(
     rx_socket: UdpSocket,
-    rx_sender: SyncSender<RamenRawInboundDatagram>,
+    rx_sender: SyncSender<RamenRxThreadEvent>,
     shutdown_flag: Arc<AtomicBool>,
 ) -> Result<JoinHandle<()>, RamenError> {
     let builder = thread::Builder::new().name(String::from("ramen_udp_rx"));
@@ -1154,8 +1171,13 @@ fn spawn_ramen_udp_receive_thread(
 
         while !shutdown_flag.load(Ordering::Relaxed) {
             match rx_socket.recv_from(&mut recv_buf) {
-                Ok((byte_count, _remote_addr)) => {
+                Ok((byte_count, remote_addr)) => {
                     if byte_count != RAMEN_PACKET_SIZE {
+                        if let Err(TrySendError::Disconnected(_)) =
+                            rx_sender.try_send(RamenRxThreadEvent::WrongLength)
+                        {
+                            break;
+                        }
                         continue;
                     }
                     let mut exact_pkt: [u8; RAMEN_PACKET_SIZE] = [0u8; RAMEN_PACKET_SIZE];
@@ -1164,8 +1186,9 @@ fn spawn_ramen_udp_receive_thread(
                             *dst = src;
                         }
                     }
-                    match rx_sender.try_send(RamenRawInboundDatagram {
+                    match rx_sender.try_send(RamenRxThreadEvent::Datagram {
                         datagram_bytes: exact_pkt,
+                        remote_addr,
                     }) {
                         Ok(()) | Err(TrySendError::Full(_)) => {}
                         Err(TrySendError::Disconnected(_)) => break,
@@ -1177,6 +1200,11 @@ fn spawn_ramen_udp_receive_thread(
                         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                     ) {
                         continue;
+                    }
+                    if let Err(TrySendError::Disconnected(_)) =
+                        rx_sender.try_send(RamenRxThreadEvent::SocketReadError)
+                    {
+                        break;
                     }
                     thread::sleep(Duration::from_millis(10));
                 }
@@ -1199,7 +1227,7 @@ fn spawn_ramen_udp_receive_thread(
 /// Sends one already-encoded 118-byte datagram with bounded Tier-1 retry.
 fn send_ramen_datagram_with_retry(
     tx_socket: &UdpSocket,
-    destination: SocketAddrV4,
+    destination: SocketAddr,
     packet: &[u8; RAMEN_PACKET_SIZE],
 ) -> Result<(), RamenError> {
     let mut last_err: RamenError = RamenError::SocketWriteFailed;
@@ -1209,14 +1237,7 @@ fn send_ramen_datagram_with_retry(
             Ok(_) => {
                 last_err = RamenError::SocketSendIncomplete;
             }
-            Err(_io_err) => {
-                #[cfg(debug_assertions)]
-                eprintln!(
-                    "RMN-{}: send_ramen_datagram_with_retry attempt {}: {:?}",
-                    RamenError::SocketWriteFailed.ramen_error_code(),
-                    attempt,
-                    _io_err.kind()
-                );
+            Err(_) => {
                 last_err = RamenError::SocketWriteFailed;
             }
         }
@@ -1236,11 +1257,15 @@ fn send_ramen_datagram_with_retry(
 /// Complete runtime state owned exclusively by the TUI thread (zero Mutexes).
 struct RamenTuiRuntime {
     app_config: RamenAppConfig,
+    local_ip_family: RamenIpProtocolFamily,
     tx_socket: UdpSocket,
-    rx_receiver: Receiver<RamenRawInboundDatagram>,
+    rx_receiver: Receiver<RamenRxThreadEvent>,
+    peer_active_endpoints: Vec<SocketAddr>,
     peer_sessions: Vec<RamenPeerSessionState>,
     lanes: Vec<RamenVerticalLane>,
     self_lane_index: Option<usize>,
+    error_log_path: Option<RamenAbsolutePath>,
+    error_log_entries_written: u32,
     input_buffer: String,
     info_bar_message: String,
     command_menu_open: bool,
@@ -1248,6 +1273,19 @@ struct RamenTuiRuntime {
 }
 
 impl RamenTuiRuntime {
+    /// Appends one bounded error entry to `<executable_parent>/ramen_error.log`
+    /// without touching stderr while the raw terminal screen is active.
+    fn record_runtime_error(&mut self, error: RamenError, debug_context: &str) {
+        if self.error_log_entries_written >= RAMEN_ERROR_LOG_MAX_ENTRIES_PER_SESSION {
+            return;
+        }
+        if let Some(ref log_path) = self.error_log_path
+            && append_ramen_error_log_entry(log_path, error, debug_context).is_ok()
+        {
+            self.error_log_entries_written = self.error_log_entries_written.saturating_add(1);
+        }
+    }
+
     /// Sends one UTF-8 chunk (or empty reset-control packet) to one specific peer.
     fn send_one_packet_to_peer_slot(
         &mut self,
@@ -1260,9 +1298,12 @@ impl RamenTuiRuntime {
             .app_config
             .borrow_remote_peer_roster()
             .borrow_peer_record_at_slot(peer_slot)?;
-        let destination: SocketAddrV4 = peer_record
-            .borrow_peer_endpoint()
-            .read_endpoint_socket_addr_v4()?;
+        let destination: SocketAddr = match self.peer_active_endpoints.get(peer_slot) {
+            Some(&addr) => addr,
+            None => peer_record
+                .borrow_peer_endpoint()
+                .read_endpoint_socket_addr()?,
+        };
         let send_pad_root: &RamenAbsolutePath = peer_record.borrow_peer_tx_pad_root();
 
         let (conf_low6, reset_action, conf_rolling): (u8, RamenResetAction, u8) =
@@ -1322,6 +1363,7 @@ impl RamenTuiRuntime {
         {
             Ok(n) => n,
             Err(err) => {
+                self.record_runtime_error(err, "tx_peer_count");
                 self.info_bar_message = format_terse_ramen_error_badge(err);
                 return;
             }
@@ -1338,6 +1380,7 @@ impl RamenTuiRuntime {
             }
             for peer_slot in 0..peer_count {
                 if let Err(send_err) = self.send_one_packet_to_peer_slot(peer_slot, chunk, None) {
+                    self.record_runtime_error(send_err, "tx_send_to_peer");
                     self.info_bar_message = format_terse_ramen_error_badge(send_err);
                 }
             }
@@ -1345,17 +1388,25 @@ impl RamenTuiRuntime {
         }
     }
 
-    /// Drains pending inbound datagrams from the RX channel.
+    /// Drains pending inbound datagrams and socket notices from the RX channel.
     fn drain_inbound_datagrams(&mut self, now_millis: u64) {
         for _step in 0..RAMEN_RX_CHANNEL_CAPACITY {
             match self.rx_receiver.try_recv() {
-                Ok(raw_dgram) => {
-                    if let Err(_drop_err) =
-                        self.process_one_inbound_datagram(&raw_dgram.datagram_bytes, now_millis)
+                Ok(RamenRxThreadEvent::Datagram {
+                    datagram_bytes,
+                    remote_addr,
+                }) => {
+                    if let Err(drop_err) =
+                        self.process_one_inbound_datagram(&datagram_bytes, remote_addr, now_millis)
                     {
-                        #[cfg(debug_assertions)]
-                        eprintln!("Ramen RX silent drop: {}", _drop_err);
+                        self.record_runtime_error(drop_err, "rx_drop");
                     }
+                }
+                Ok(RamenRxThreadEvent::WrongLength) => {
+                    self.record_runtime_error(RamenError::PacketWrongLength, "rx_wrong_length");
+                }
+                Ok(RamenRxThreadEvent::SocketReadError) => {
+                    self.record_runtime_error(RamenError::SocketReadFailed, "rx_socket_read");
                 }
                 Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
             }
@@ -1363,10 +1414,11 @@ impl RamenTuiRuntime {
     }
 
     /// Processes one 118-byte datagram through fail-fast validation, Poly1305 auth,
-    /// asymmetric post-auth pad burn, and escrow delivery.
+    /// authenticated endpoint roaming, asymmetric post-auth pad burn, and escrow delivery.
     fn process_one_inbound_datagram(
         &mut self,
         datagram: &[u8; RAMEN_PACKET_SIZE],
+        remote_addr: SocketAddr,
         now_millis: u64,
     ) -> Result<(), RamenError> {
         let local_now_mod_4096: u16 = read_current_timestamp_mod_4096_secs()?;
@@ -1397,6 +1449,17 @@ impl RamenTuiRuntime {
         )?;
 
         let decoded = authenticate_and_decode_ramen_packet(datagram, header, &recv_pad_line)?;
+
+        // Authenticated Endpoint Roaming: strictly AFTER Poly1305 verification succeeds,
+        // update the peer's active reply address if the address family matches.
+        // Handles IPv6 Privacy Extension temporary source addresses without spoofing risk.
+        let family_matches: bool = match self.local_ip_family {
+            RamenIpProtocolFamily::Ipv4 => remote_addr.is_ipv4(),
+            RamenIpProtocolFamily::Ipv6 => remote_addr.is_ipv6(),
+        };
+        if family_matches && let Some(active_ep) = self.peer_active_endpoints.get_mut(peer_slot) {
+            *active_ep = remote_addr;
+        }
 
         let delivery_batch = {
             let session = match self.peer_sessions.get_mut(peer_slot) {
@@ -1804,17 +1867,26 @@ pub fn run_ramen_tunnel_application() -> Result<(), RamenError> {
 
     clean_profile_share_directory_or_prompt_on_error(&active_profile_dir)?;
 
-    let self_addr: SocketAddrV4 = app_config
+    let error_log_path: Option<RamenAbsolutePath> = build_default_error_log_path().ok();
+    let local_ip_family: RamenIpProtocolFamily = app_config.read_local_ip_protocol_family()?;
+    let self_addr: SocketAddr = app_config
         .borrow_local_self_endpoint()
-        .read_endpoint_socket_addr_v4()?;
+        .read_endpoint_socket_addr()?;
 
     let tx_socket: UdpSocket = match UdpSocket::bind(self_addr) {
         Ok(sock) => sock,
         Err(_bind_err) => {
+            if let Some(ref log_path) = error_log_path {
+                let _ = append_ramen_error_log_entry(
+                    log_path,
+                    RamenError::SocketBindFailed,
+                    "startup_udp_bind",
+                );
+            }
             #[cfg(debug_assertions)]
             eprintln!(
                 "RMN-{}: UdpSocket::bind({}) failed: {:?} \
-                     (hint: self_ip4 must be 0.0.0.0 or a local interface IP, not a router public WAN IP)",
+                 (hint: self_ip6 should be :: or a local IPv6; self_ip4 should be 0.0.0.0 or a local IPv4)",
                 RamenError::SocketBindFailed.ramen_error_code(),
                 self_addr,
                 _bind_err.kind()
@@ -1836,15 +1908,25 @@ pub fn run_ramen_tunnel_application() -> Result<(), RamenError> {
 
     let roster = app_config.borrow_remote_peer_roster();
     let peer_count: usize = roster.read_ramen_peer_count()?;
+    let mut peer_active_endpoints: Vec<SocketAddr> = Vec::with_capacity(peer_count);
     let mut peer_sessions: Vec<RamenPeerSessionState> = Vec::with_capacity(peer_count);
     let mut lanes: Vec<RamenVerticalLane> = Vec::with_capacity(peer_count.saturating_add(1));
+    let mut missing_rx_pad_detected: bool = false;
 
     for slot_idx in 0..peer_count {
         let peer_rec = roster.borrow_peer_record_at_slot(slot_idx)?;
+        peer_active_endpoints.push(
+            peer_rec
+                .borrow_peer_endpoint()
+                .read_endpoint_socket_addr()?,
+        );
         let initial_rx_cursor: u32 =
             match find_first_available_ramen_pad_index(peer_rec.borrow_peer_rx_pad_root())? {
                 Some(idx) => idx.read_pad_index_u32()?,
-                None => 0,
+                None => {
+                    missing_rx_pad_detected = true;
+                    0
+                }
             };
         peer_sessions.push(RamenPeerSessionState::create_initial_peer_session_state(
             initial_rx_cursor,
@@ -1871,7 +1953,7 @@ pub fn run_ramen_tunnel_application() -> Result<(), RamenError> {
 
     let shutdown_flag = Arc::new(AtomicBool::new(false));
     let (rx_sender, rx_receiver) =
-        mpsc::sync_channel::<RamenRawInboundDatagram>(RAMEN_RX_CHANNEL_CAPACITY);
+        mpsc::sync_channel::<RamenRxThreadEvent>(RAMEN_RX_CHANNEL_CAPACITY);
     let rx_thread_handle =
         spawn_ramen_udp_receive_thread(rx_socket, rx_sender, Arc::clone(&shutdown_flag))?;
 
@@ -1881,18 +1963,35 @@ pub fn run_ramen_tunnel_application() -> Result<(), RamenError> {
         run_ramen_boot_screen(&mut terminal_guard)?;
     }
 
+    let initial_info_message = if missing_rx_pad_detected {
+        format!(
+            "{} (receive pad empty)",
+            format_terse_ramen_error_badge(RamenError::PadLineNotFound)
+        )
+    } else {
+        String::from("Ready.")
+    };
+
     let mut runtime = RamenTuiRuntime {
         app_config,
+        local_ip_family,
         tx_socket,
         rx_receiver,
+        peer_active_endpoints,
         peer_sessions,
         lanes,
         self_lane_index,
+        error_log_path,
+        error_log_entries_written: 0,
         input_buffer: String::new(),
-        info_bar_message: String::from("Ready."),
+        info_bar_message: initial_info_message,
         command_menu_open: false,
         origin_instant: Instant::now(),
     };
+
+    if missing_rx_pad_detected {
+        runtime.record_runtime_error(RamenError::PadLineNotFound, "startup_rx_pad_empty");
+    }
 
     let mut should_exit: bool = false;
     while !should_exit {
@@ -1909,63 +2008,95 @@ pub fn run_ramen_tunnel_application() -> Result<(), RamenError> {
             .draw(|frame| runtime.render_ramen_frame(frame, now_millis))
             .is_err()
         {
+            runtime.record_runtime_error(RamenError::TuiRenderFrameFailed, "tui_draw");
             runtime.info_bar_message =
                 format_terse_ramen_error_badge(RamenError::TuiRenderFrameFailed);
         }
 
-        match event::poll(Duration::from_millis(RAMEN_EVENT_POLL_MILLIS)) {
-            Ok(true) => match event::read() {
-                Ok(Event::Key(key_ev)) if key_ev.kind == KeyEventKind::Press => {
-                    if runtime.command_menu_open {
-                        match key_ev.code {
-                            KeyCode::Esc | KeyCode::Enter => {
-                                runtime.command_menu_open = false;
-                            }
-                            KeyCode::Char('q') | KeyCode::Char('Q') => {
-                                should_exit = true;
-                            }
-                            KeyCode::Char(digit_ch) if ('1'..='8').contains(&digit_ch) => {
-                                if let Some(d) = digit_ch.to_digit(10) {
-                                    let slot_idx: usize =
-                                        usize::try_from(d.saturating_sub(1)).unwrap_or(99);
-                                    if slot_idx < runtime.peer_sessions.len() {
-                                        runtime.trigger_peer_reset_from_menu(slot_idx);
-                                        runtime.command_menu_open = false;
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
-                    } else {
-                        match key_ev.code {
-                            KeyCode::Esc => {
-                                runtime.command_menu_open = true;
-                            }
-                            KeyCode::Enter => {
-                                runtime.broadcast_user_input_line();
-                            }
-                            KeyCode::Backspace => {
-                                let _ = runtime.input_buffer.pop();
-                            }
-                            KeyCode::Char(ch)
-                                if runtime.input_buffer.chars().count() < RAMEN_INPUT_MAX_CHARS =>
-                            {
-                                runtime.input_buffer.push(ch);
-                            }
-                            _ => {}
+        let first_event_ready: bool =
+            match event::poll(Duration::from_millis(RAMEN_EVENT_POLL_MILLIS)) {
+                Ok(ready) => ready,
+                Err(_) => {
+                    runtime.record_runtime_error(RamenError::TuiEventPollFailed, "event_poll");
+                    runtime.info_bar_message =
+                        format_terse_ramen_error_badge(RamenError::TuiEventPollFailed);
+                    false
+                }
+            };
+
+        if first_event_ready {
+            for event_step in 0..RAMEN_MAX_EVENTS_PER_TICK {
+                if event_step > 0 {
+                    match event::poll(Duration::ZERO) {
+                        Ok(true) => {}
+                        Ok(false) => break,
+                        Err(_) => {
+                            runtime.record_runtime_error(
+                                RamenError::TuiEventPollFailed,
+                                "event_poll_drain",
+                            );
+                            runtime.info_bar_message =
+                                format_terse_ramen_error_badge(RamenError::TuiEventPollFailed);
+                            break;
                         }
                     }
                 }
-                Ok(_) => {}
-                Err(_) => {
-                    runtime.info_bar_message =
-                        format_terse_ramen_error_badge(RamenError::TuiEventPollFailed);
+                match event::read() {
+                    Ok(Event::Key(key_ev))
+                        if matches!(key_ev.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
+                    {
+                        if runtime.command_menu_open {
+                            match key_ev.code {
+                                KeyCode::Esc | KeyCode::Enter => {
+                                    runtime.command_menu_open = false;
+                                }
+                                KeyCode::Char('q') | KeyCode::Char('Q') => {
+                                    should_exit = true;
+                                }
+                                KeyCode::Char(digit_ch) if ('1'..='8').contains(&digit_ch) => {
+                                    if let Some(d) = digit_ch.to_digit(10) {
+                                        let slot_idx: usize =
+                                            usize::try_from(d.saturating_sub(1)).unwrap_or(99);
+                                        if slot_idx < runtime.peer_sessions.len() {
+                                            runtime.trigger_peer_reset_from_menu(slot_idx);
+                                            runtime.command_menu_open = false;
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        } else {
+                            match key_ev.code {
+                                KeyCode::Esc => {
+                                    runtime.command_menu_open = true;
+                                }
+                                KeyCode::Enter => {
+                                    runtime.broadcast_user_input_line();
+                                }
+                                KeyCode::Backspace => {
+                                    let _ = runtime.input_buffer.pop();
+                                }
+                                KeyCode::Char(ch)
+                                    if runtime.input_buffer.chars().count()
+                                        < RAMEN_INPUT_MAX_CHARS =>
+                                {
+                                    runtime.input_buffer.push(ch);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(_) => {
+                        runtime.record_runtime_error(RamenError::TuiEventPollFailed, "event_read");
+                        runtime.info_bar_message =
+                            format_terse_ramen_error_badge(RamenError::TuiEventPollFailed);
+                        break;
+                    }
                 }
-            },
-            Ok(false) => {}
-            Err(_) => {
-                runtime.info_bar_message =
-                    format_terse_ramen_error_badge(RamenError::TuiEventPollFailed);
+                if should_exit {
+                    break;
+                }
             }
         }
     }
