@@ -101,8 +101,30 @@ pub const RAMEN_LINE_FILE_PATH_MAX_BYTES: usize = RAMEN_ABSOLUTE_PATH_MAX_BYTES 
 const RAMEN_PROFILE_WALK_MAX_DEPTH: usize = 4;
 const RAMEN_PROFILE_WALK_MAX_STEPS: usize = 2_048;
 const RAMEN_SHARE_MAX_DIR_DEPTH: usize = 16;
-const RAMEN_SHARE_CLEANUP_MAX_OPERATIONS: usize = 500_000;
+/// Strictly a loop-iteration upper bound (not a memory allocation) for wiping
+/// `<profile_dir>/share/` on boot. Sized so multi-pad profiles across up to
+/// `RAMEN_MAX_PEERS` (8) collaborators never exhaust the loop guard (`RMN-172`).
+const RAMEN_SHARE_CLEANUP_MAX_OPERATIONS: usize = 100_000_000;
 const RAMEN_SHARE_MAX_FILE_BYTES: u64 = 16_777_216;
+
+/// Number of OTP pad lines in one page (`line_000`..=`line_255`).
+pub const RAMEN_PAD_LINES_PER_PAGE: u64 = 256;
+/// Number of OTP pad lines in one full pad (`256` pages = `65,536` lines).
+pub const RAMEN_PAD_LINES_PER_PAD: u64 = 65_536;
+/// Number of OTP pad lines in one full `padnest_0` (`256` pads = `16,777,216` lines).
+pub const RAMEN_PAD_LINES_PER_NEST0: u64 = 16_777_216;
+/// Maximum lines addressable by the 4-byte `[nest0, pad, page, line]` index (`256^4`).
+pub const RAMEN_PAD_MAX_TOTAL_LINES: u64 = 4_294_967_296;
+/// Typical filesystem block size (4 KiB) used to estimate actual on-disk block
+/// consumption for individual 128-byte pad line files.
+pub const RAMEN_PAD_TYPICAL_FS_BLOCK_BYTES: u64 = 4_096;
+/// Soft warning threshold in lines per peer (`1` full pad = `65,536` lines).
+/// Above this threshold, `--setup` warns about file count, disk blocks, and generation time.
+pub const RAMEN_SETUP_WARN_THRESHOLD_LINES: u64 = RAMEN_PAD_LINES_PER_PAD;
+/// Practical upper bound in lines per peer for one `--setup` run (`16` full pads =
+/// `1,048,576` lines, or `2,097,152` files including the `share/` copy) to guard against
+/// accidental filesystem inode exhaustion.
+pub const RAMEN_SETUP_MAX_LINES_PER_PEER: u64 = 1_048_576;
 
 pub const RAMEN_IDENTITY_NAME_MAX_BYTES: usize = 32;
 pub const RAMEN_DISPLAY_NAME_MAX_BYTES: usize = 48;
@@ -117,6 +139,14 @@ const RAMEN_DECIMAL_DIGITS: [u8; 10] = *b"0123456789";
 pub const RAMEN_SOCKET_RECV_BUFFER_BYTES: usize = 256;
 pub const RAMEN_SOCKET_SEND_MAX_ATTEMPTS: u32 = 3;
 pub const RAMEN_SOCKET_SEND_BACKOFF_MILLIS: u64 = 5;
+
+/// Default TUI color palette RGB values (overridable per profile in `ramen.toml`).
+/// - `RAMEN_DEFAULT_TUI_INFO_RGB`:  quiet info-bar text on black background (`tui_info_rgb`).
+/// - `RAMEN_DEFAULT_TUI_TEXT_RGB`:  settled main vertical lane text (`tui_text_rgb`).
+/// - `RAMEN_DEFAULT_TUI_INPUT_RGB`: bottom text-input bar (`tui_input_rgb`).
+pub const RAMEN_DEFAULT_TUI_INFO_RGB: (u8, u8, u8) = (28, 130, 42);
+pub const RAMEN_DEFAULT_TUI_TEXT_RGB: (u8, u8, u8) = (45, 168, 58);
+pub const RAMEN_DEFAULT_TUI_INPUT_RGB: (u8, u8, u8) = (195, 130, 60);
 
 /// Compile-time bijective Pearson permutation table (`gcd(167, 256) == 1`).
 /// Runs strictly at compile time (never at runtime); used only for the 1-byte
@@ -162,6 +192,12 @@ const _: () = {
     assert!(RAMEN_ABSOLUTE_PATH_MAX_BYTES + 48 <= RAMEN_LINE_FILE_PATH_MAX_BYTES);
     assert!(RAMEN_TOML_MAX_LOOP_ITERATIONS == RAMEN_TOML_MAX_BYTES_SCANNED + 16);
     assert!(RAMEN_DISPLAY_NAME_MAX_BYTES >= RAMEN_IDENTITY_NAME_MAX_BYTES);
+    assert!(RAMEN_PAD_LINES_PER_PAGE == 256);
+    assert!(RAMEN_PAD_LINES_PER_PAD == RAMEN_PAD_LINES_PER_PAGE * 256);
+    assert!(RAMEN_PAD_LINES_PER_NEST0 == RAMEN_PAD_LINES_PER_PAD * 256);
+    assert!(RAMEN_PAD_MAX_TOTAL_LINES == RAMEN_PAD_LINES_PER_NEST0 * 256);
+    assert!(RAMEN_SETUP_WARN_THRESHOLD_LINES <= RAMEN_SETUP_MAX_LINES_PER_PEER);
+    assert!(RAMEN_SETUP_MAX_LINES_PER_PEER <= RAMEN_PAD_MAX_TOTAL_LINES);
 };
 
 // =============================================================================
@@ -270,6 +306,8 @@ pub enum RamenError {
     PadLineSymlinkRejected = 170,
     PadShareSymlinkDetected = 171,
     PadShareCleanupFailed = 172,
+    PadSizeSpecInvalid = 173,
+    PadSizeExceedsSetupLimit = 174,
 
     #[allow(dead_code)]
     SessionEscrowFull = 200,
@@ -288,6 +326,7 @@ pub enum RamenError {
     SetupStdinReadFailed = 306,
     SetupStdoutWriteFailed = 307,
     ErrorLogWriteFailed = 308,
+    SetupPadSizeRetryBudgetExhausted = 309,
 
     InternalErrorCodeRenderFailed = 400,
     InternalPortIntegrityFailed = 401,
@@ -303,6 +342,7 @@ pub enum RamenError {
     InternalIpAddressIntegrityFailed = 411,
     InternalDisplayNameIntegrityFailed = 412,
     InternalColorRgbIntegrityFailed = 413,
+    InternalPadSizeSpecIntegrityFailed = 414,
 }
 
 impl RamenError {
@@ -392,6 +432,8 @@ impl RamenError {
             | RamenError::PadLineSymlinkRejected
             | RamenError::PadShareSymlinkDetected
             | RamenError::PadShareCleanupFailed
+            | RamenError::PadSizeSpecInvalid
+            | RamenError::PadSizeExceedsSetupLimit
             | RamenError::SessionEscrowFull
             | RamenError::SessionPadIndexOverflow
             | RamenError::SessionPeerSlotNotFound
@@ -403,6 +445,7 @@ impl RamenError {
             | RamenError::SetupStdinReadFailed
             | RamenError::SetupStdoutWriteFailed
             | RamenError::ErrorLogWriteFailed
+            | RamenError::SetupPadSizeRetryBudgetExhausted
             | RamenError::InternalErrorCodeRenderFailed
             | RamenError::InternalPortIntegrityFailed
             | RamenError::InternalIpv4IntegrityFailed
@@ -416,7 +459,8 @@ impl RamenError {
             | RamenError::InternalPoly1305ArithmeticFailed
             | RamenError::InternalIpAddressIntegrityFailed
             | RamenError::InternalDisplayNameIntegrityFailed
-            | RamenError::InternalColorRgbIntegrityFailed => false,
+            | RamenError::InternalColorRgbIntegrityFailed
+            | RamenError::InternalPadSizeSpecIntegrityFailed => false,
         }
     }
 
@@ -476,8 +520,11 @@ impl std::fmt::Display for RamenError {
 mod ramen_validated_types {
     use super::{
         RAMEN_ABSOLUTE_PATH_MAX_BYTES, RAMEN_COLLABORATOR_ID_MAX, RAMEN_COLLABORATOR_ID_MIN,
+        RAMEN_DEFAULT_TUI_INFO_RGB, RAMEN_DEFAULT_TUI_INPUT_RGB, RAMEN_DEFAULT_TUI_TEXT_RGB,
         RAMEN_DISPLAY_NAME_MAX_BYTES, RAMEN_IDENTITY_NAME_MAX_BYTES, RAMEN_INDEX_LOW6_MASK,
-        RAMEN_MAX_PEERS, RamenError,
+        RAMEN_MAX_PEERS, RAMEN_PAD_LINE_SIZE, RAMEN_PAD_LINES_PER_NEST0, RAMEN_PAD_LINES_PER_PAD,
+        RAMEN_PAD_LINES_PER_PAGE, RAMEN_PAD_TYPICAL_FS_BLOCK_BYTES, RAMEN_SETUP_MAX_LINES_PER_PEER,
+        RamenError,
     };
 
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -1033,14 +1080,27 @@ mod ramen_validated_types {
         input_bar_fg_rgb: RamenRgbColor,
     }
 
+    // Adjust color, brightness, defulats here
     impl RamenTuiColorPalette {
         /// Default palette: muted green-on-black info bar, brighter settled lane text,
         /// and muted warm orange input prompt.
         pub const fn default_ramen_tui_palette() -> RamenTuiColorPalette {
             RamenTuiColorPalette {
-                info_bar_fg_rgb: RamenRgbColor::from_rgb_channels(28, 130, 42),
-                lane_text_settled_rgb: RamenRgbColor::from_rgb_channels(80, 215, 95),
-                input_bar_fg_rgb: RamenRgbColor::from_rgb_channels(195, 130, 60),
+                info_bar_fg_rgb: RamenRgbColor::from_rgb_channels(
+                    RAMEN_DEFAULT_TUI_INFO_RGB.0,
+                    RAMEN_DEFAULT_TUI_INFO_RGB.1,
+                    RAMEN_DEFAULT_TUI_INFO_RGB.2,
+                ),
+                lane_text_settled_rgb: RamenRgbColor::from_rgb_channels(
+                    RAMEN_DEFAULT_TUI_TEXT_RGB.0,
+                    RAMEN_DEFAULT_TUI_TEXT_RGB.1,
+                    RAMEN_DEFAULT_TUI_TEXT_RGB.2,
+                ),
+                input_bar_fg_rgb: RamenRgbColor::from_rgb_channels(
+                    RAMEN_DEFAULT_TUI_INPUT_RGB.0,
+                    RAMEN_DEFAULT_TUI_INPUT_RGB.1,
+                    RAMEN_DEFAULT_TUI_INPUT_RGB.2,
+                ),
             }
         }
 
@@ -1217,6 +1277,189 @@ mod ramen_validated_types {
         pub fn read_pad_index_low6(&self) -> Result<u8, RamenError> {
             let bytes: [u8; 4] = self.read_pad_index_bytes()?;
             Ok(bytes[3] & RAMEN_INDEX_LOW6_MASK)
+        }
+    }
+
+    /// Complement-rechecked contiguous OTP padset size specification for `--setup`.
+    ///
+    /// ## Project Context
+    /// Ramen's receiver session state machine (`RamenPeerSessionState`) expects
+    /// strictly contiguous big-endian `u32` pad indices (`0..total_lines`). This
+    /// enforced custom type sums additive hierarchy inputs (`padnest_0`, `pads`,
+    /// `pages`, `lines`) into one validated contiguous line count within
+    /// `1..=RAMEN_SETUP_MAX_LINES_PER_PEER`, preventing index gaps (which would
+    /// cause false-positive red traffic lights) and accidental inode exhaustion.
+    /// Stored strictly as raw `u64` + bitwise complement so post-construction
+    /// memory corruption is caught on every read (`RMN-414`).
+    #[cfg_attr(any(test, debug_assertions), derive(Debug))]
+    #[derive(Copy, Clone, PartialEq, Eq)]
+    pub struct RamenPadSizeSpec {
+        total_lines_u64: u64,
+        total_lines_u64_complement: u64,
+    }
+
+    impl RamenPadSizeSpec {
+        /// Sums additive hierarchy counts (`nest0`, `pads`, `pages`, `extra_lines`)
+        /// into a validated contiguous padset size (`1..=RAMEN_SETUP_MAX_LINES_PER_PEER`).
+        pub fn assemble_pad_size_from_hierarchy_counts(
+            nest0_count: u64,
+            pad_count: u64,
+            page_count: u64,
+            extra_line_count: u64,
+        ) -> Result<RamenPadSizeSpec, RamenError> {
+            let nest0_lines: u64 = match nest0_count.checked_mul(RAMEN_PAD_LINES_PER_NEST0) {
+                Some(v) => v,
+                None => {
+                    #[cfg(debug_assertions)]
+                    eprintln!(
+                        "RMN-{}: assemble_pad_size_from_hierarchy_counts: nest0_count {} overflowed",
+                        RamenError::PadSizeExceedsSetupLimit.ramen_error_code(),
+                        nest0_count
+                    );
+                    return Err(RamenError::PadSizeExceedsSetupLimit);
+                }
+            };
+            let pad_lines: u64 = match pad_count.checked_mul(RAMEN_PAD_LINES_PER_PAD) {
+                Some(v) => v,
+                None => {
+                    #[cfg(debug_assertions)]
+                    eprintln!(
+                        "RMN-{}: assemble_pad_size_from_hierarchy_counts: pad_count {} overflowed",
+                        RamenError::PadSizeExceedsSetupLimit.ramen_error_code(),
+                        pad_count
+                    );
+                    return Err(RamenError::PadSizeExceedsSetupLimit);
+                }
+            };
+            let page_lines: u64 = match page_count.checked_mul(RAMEN_PAD_LINES_PER_PAGE) {
+                Some(v) => v,
+                None => {
+                    #[cfg(debug_assertions)]
+                    eprintln!(
+                        "RMN-{}: assemble_pad_size_from_hierarchy_counts: page_count {} overflowed",
+                        RamenError::PadSizeExceedsSetupLimit.ramen_error_code(),
+                        page_count
+                    );
+                    return Err(RamenError::PadSizeExceedsSetupLimit);
+                }
+            };
+
+            let total_lines_u64: u64 = match nest0_lines
+                .checked_add(pad_lines)
+                .and_then(|s| s.checked_add(page_lines))
+                .and_then(|s| s.checked_add(extra_line_count))
+            {
+                Some(total) => total,
+                None => {
+                    #[cfg(debug_assertions)]
+                    eprintln!(
+                        "RMN-{}: assemble_pad_size_from_hierarchy_counts: total sum overflowed",
+                        RamenError::PadSizeExceedsSetupLimit.ramen_error_code()
+                    );
+                    return Err(RamenError::PadSizeExceedsSetupLimit);
+                }
+            };
+
+            if total_lines_u64 == 0 {
+                #[cfg(debug_assertions)]
+                eprintln!(
+                    "RMN-{}: assemble_pad_size_from_hierarchy_counts: total_lines == 0",
+                    RamenError::PadSizeSpecInvalid.ramen_error_code()
+                );
+                return Err(RamenError::PadSizeSpecInvalid);
+            }
+
+            if total_lines_u64 > RAMEN_SETUP_MAX_LINES_PER_PEER {
+                #[cfg(debug_assertions)]
+                eprintln!(
+                    "RMN-{}: assemble_pad_size_from_hierarchy_counts: {} exceeds setup limit {}",
+                    RamenError::PadSizeExceedsSetupLimit.ramen_error_code(),
+                    total_lines_u64,
+                    RAMEN_SETUP_MAX_LINES_PER_PEER
+                );
+                return Err(RamenError::PadSizeExceedsSetupLimit);
+            }
+
+            Ok(RamenPadSizeSpec {
+                total_lines_u64,
+                total_lines_u64_complement: !total_lines_u64,
+            })
+        }
+
+        pub fn recheck_pad_size_spec_integrity(&self) -> Result<(), RamenError> {
+            let intact: bool = (self.total_lines_u64 == !self.total_lines_u64_complement)
+                && (1..=RAMEN_SETUP_MAX_LINES_PER_PEER).contains(&self.total_lines_u64);
+            #[cfg(all(debug_assertions, not(test)))]
+            debug_assert!(
+                intact,
+                "RMN-{}: recheck_pad_size_spec_integrity failed",
+                RamenError::InternalPadSizeSpecIntegrityFailed.ramen_error_code()
+            );
+            if !intact {
+                return Err(RamenError::InternalPadSizeSpecIntegrityFailed);
+            }
+            Ok(())
+        }
+
+        /// Returns the validated total number of contiguous OTP lines (packets).
+        pub fn read_pad_size_total_lines(&self) -> Result<u64, RamenError> {
+            self.recheck_pad_size_spec_integrity()?;
+            Ok(self.total_lines_u64)
+        }
+
+        /// Returns the inclusive final `RamenPadLineIndex` (`total_lines - 1`) for
+        /// contiguous generation from `0..=last_index`.
+        pub fn read_pad_size_last_inclusive_index(&self) -> Result<RamenPadLineIndex, RamenError> {
+            self.recheck_pad_size_spec_integrity()?;
+            let last_u64: u64 = self
+                .total_lines_u64
+                .checked_sub(1)
+                .ok_or(RamenError::InternalPadSizeSpecIntegrityFailed)?;
+            let last_u32: u32 = u32::try_from(last_u64)
+                .map_err(|_| RamenError::InternalPadSizeSpecIntegrityFailed)?;
+            Ok(RamenPadLineIndex::from_pad_index_u32(last_u32))
+        }
+
+        /// Returns total files written during `--setup` (local send pad + `share/` copy).
+        pub fn read_pad_size_total_files_with_share_copy(&self) -> Result<u64, RamenError> {
+            self.recheck_pad_size_spec_integrity()?;
+            self.total_lines_u64
+                .checked_mul(2)
+                .ok_or(RamenError::InternalPadSizeSpecIntegrityFailed)
+        }
+
+        /// Returns logical cryptographic data size in bytes for one copy (`lines * 128 B`).
+        pub fn read_pad_size_logical_bytes_single_copy(&self) -> Result<u64, RamenError> {
+            self.recheck_pad_size_spec_integrity()?;
+            let line_size_u64: u64 = u64::try_from(RAMEN_PAD_LINE_SIZE)
+                .map_err(|_| RamenError::InternalPadSizeSpecIntegrityFailed)?;
+            self.total_lines_u64
+                .checked_mul(line_size_u64)
+                .ok_or(RamenError::InternalPadSizeSpecIntegrityFailed)
+        }
+
+        /// Returns logical cryptographic data size in bytes for both copies (local + `share/`).
+        pub fn read_pad_size_logical_bytes_with_share_copy(&self) -> Result<u64, RamenError> {
+            self.read_pad_size_logical_bytes_single_copy()?
+                .checked_mul(2)
+                .ok_or(RamenError::InternalPadSizeSpecIntegrityFailed)
+        }
+
+        /// Returns estimated on-disk block usage in bytes for one copy assuming typical
+        /// 4 KiB filesystem allocation blocks (`lines * 4,096 B`).
+        pub fn read_pad_size_typical_disk_bytes_single_copy(&self) -> Result<u64, RamenError> {
+            self.recheck_pad_size_spec_integrity()?;
+            self.total_lines_u64
+                .checked_mul(RAMEN_PAD_TYPICAL_FS_BLOCK_BYTES)
+                .ok_or(RamenError::InternalPadSizeSpecIntegrityFailed)
+        }
+
+        /// Returns estimated on-disk block usage in bytes for both copies (local + `share/`)
+        /// prior to first-boot `share/` cleanup.
+        pub fn read_pad_size_typical_disk_bytes_with_share_copy(&self) -> Result<u64, RamenError> {
+            self.read_pad_size_typical_disk_bytes_single_copy()?
+                .checked_mul(2)
+                .ok_or(RamenError::InternalPadSizeSpecIntegrityFailed)
         }
     }
 
@@ -1757,12 +2000,22 @@ mod ramen_validated_types {
             assert_eq!(err, RamenError::InternalColorRgbIntegrityFailed);
             assert_eq!(err.ramen_error_code(), 413);
         }
+
+        #[test]
+        fn rmn_read_pad_size_spec_catches_corrupt_complement_with_code_414() {
+            let mut corrupt =
+                RamenPadSizeSpec::assemble_pad_size_from_hierarchy_counts(0, 0, 1, 0).unwrap();
+            corrupt.total_lines_u64 ^= 0x01;
+            let err = corrupt.read_pad_size_total_lines().unwrap_err();
+            assert_eq!(err, RamenError::InternalPadSizeSpecIntegrityFailed);
+            assert_eq!(err.ramen_error_code(), 414);
+        }
     }
 }
 
 pub use ramen_validated_types::{
     RamenAbsolutePath, RamenAppConfig, RamenCollaboratorId, RamenDisplayName, RamenEndpoint,
-    RamenIdentityName, RamenIpAddress, RamenIpProtocolFamily, RamenPadLineIndex,
+    RamenIdentityName, RamenIpAddress, RamenIpProtocolFamily, RamenPadLineIndex, RamenPadSizeSpec,
     RamenPeerConfigRecord, RamenPeerRoster, RamenRgbColor, RamenTuiColorPalette, RamenUdpPort,
 };
 
@@ -2998,6 +3251,10 @@ pub fn write_ramen_app_config_to_toml(
              tui_info_rgb = \"{info_r},{info_g},{info_b}\"\n\
              tui_text_rgb = \"{text_r},{text_g},{text_b}\"\n\
              tui_input_rgb = \"{input_r},{input_g},{input_b}\"\n\
+             #\n\
+             # Bright text for main body: 80,215,95\n\
+             # standard body brightness: 68, 183, 81\n\
+             # Dimmer, muted: 64, 172, 76\n\
              \n\
              peer_count = {peer_count}\n",
         ip_type = ip_family.read_ip_type_toml_str(),
@@ -3137,19 +3394,29 @@ fn read_os_entropy_pad_line(
         .map_err(|_| RamenError::EntropySourceReadFailed)
 }
 
-/// Generates a 4-byte OTP send padset and writes the byte-identical share copy
+/// Generates a strictly contiguous 4-byte OTP send padset from index `0` through
+/// `last_inclusive_index` (inclusive) and writes a byte-identical handoff copy
 /// into `share_pad_root` in one bounded, zero-heap pass.
+///
+/// ## Project Context
+/// Every preceding page (`0..=255` lines), preceding pad (`0..=255` pages), and
+/// preceding `padnest_0` (`0..=255` pads) is filled completely before advancing
+/// to the next container so `RamenPeerSessionState` never encounters index gaps
+/// that would falsely trigger a broken (red) traffic light.
 pub fn generate_ramen_otp_padset_with_share_copy(
     send_pad_root: &RamenAbsolutePath,
     share_pad_root: &RamenAbsolutePath,
-    max_bounds: RamenPadLineIndex,
-) -> Result<u32, RamenError> {
+    last_inclusive_index: RamenPadLineIndex,
+) -> Result<u64, RamenError> {
     let send_str = send_pad_root.read_absolute_path_str()?;
     let share_str = share_pad_root.read_absolute_path_str()?;
     if send_str == share_str {
         return Err(RamenError::ConfigTxAndRxPadPathsIdentical);
     }
-    let [max_nest0, max_pad, max_page, max_line] = max_bounds.read_pad_index_bytes()?;
+    let last_index_u32: u32 = last_inclusive_index.read_pad_index_u32()?;
+    let total_lines_u64: u64 = u64::from(last_index_u32)
+        .checked_add(1)
+        .ok_or(RamenError::SessionPadIndexOverflow)?;
 
     let mut entropy_file =
         File::open(RAMEN_ENTROPY_SOURCE_PATH).map_err(|_| RamenError::EntropySourceOpenFailed)?;
@@ -3160,68 +3427,54 @@ pub fn generate_ramen_otp_padset_with_share_copy(
     let mut send_path_buf = [0u8; RAMEN_LINE_FILE_PATH_MAX_BYTES];
     let mut share_path_buf = [0u8; RAMEN_LINE_FILE_PATH_MAX_BYTES];
     let mut entropy_line = [0u8; RAMEN_PAD_LINE_SIZE];
-    let mut lines_created: u32 = 0;
+    let mut lines_created: u64 = 0;
 
-    for nest0 in 0..=max_nest0 {
-        for pad in 0..=max_pad {
-            for page in 0..=max_page {
-                let first_idx = RamenPadLineIndex::from_pad_index_bytes([nest0, pad, page, 0]);
-                let send_first = build_pad_line_file_path_in_buffer(
-                    send_pad_root,
-                    first_idx,
-                    &mut send_path_buf,
-                )?;
-                let send_page_dir = Path::new(send_first)
-                    .parent()
-                    .ok_or(RamenError::PadDirectoryCreateFailed)?;
-                if fs::create_dir_all(send_page_dir).is_err() {
-                    return Err(RamenError::PadDirectoryCreateFailed);
-                }
+    for seq_u64 in 0..total_lines_u64 {
+        let seq_u32: u32 =
+            u32::try_from(seq_u64).map_err(|_| RamenError::SessionPadIndexOverflow)?;
+        let line_idx = RamenPadLineIndex::from_pad_index_u32(seq_u32);
+        let [_nest0, _pad, _page, line_byte] = line_idx.read_pad_index_bytes()?;
 
-                let share_first = build_pad_line_file_path_in_buffer(
-                    share_pad_root,
-                    first_idx,
-                    &mut share_path_buf,
-                )?;
-                let share_page_dir = Path::new(share_first)
-                    .parent()
-                    .ok_or(RamenError::PadDirectoryCreateFailed)?;
-                if fs::create_dir_all(share_page_dir).is_err() {
-                    return Err(RamenError::PadDirectoryCreateFailed);
-                }
+        let send_line_str =
+            build_pad_line_file_path_in_buffer(send_pad_root, line_idx, &mut send_path_buf)?;
+        let share_line_str =
+            build_pad_line_file_path_in_buffer(share_pad_root, line_idx, &mut share_path_buf)?;
 
-                for line in 0..=max_line {
-                    let line_idx =
-                        RamenPadLineIndex::from_pad_index_bytes([nest0, pad, page, line]);
-                    let send_line_str = build_pad_line_file_path_in_buffer(
-                        send_pad_root,
-                        line_idx,
-                        &mut send_path_buf,
-                    )?;
-                    let share_line_str = build_pad_line_file_path_in_buffer(
-                        share_pad_root,
-                        line_idx,
-                        &mut share_path_buf,
-                    )?;
-                    read_os_entropy_pad_line(&mut entropy_file, &mut entropy_line)?;
+        if line_byte == 0 {
+            let send_page_dir = Path::new(send_line_str)
+                .parent()
+                .ok_or(RamenError::PadDirectoryCreateFailed)?;
+            if fs::create_dir_all(send_page_dir).is_err() {
+                return Err(RamenError::PadDirectoryCreateFailed);
+            }
 
-                    let mut send_file = File::create(send_line_str)
-                        .map_err(|_| RamenError::PadLineFileCreateFailed)?;
-                    if send_file.write_all(&entropy_line).is_err() {
-                        return Err(RamenError::PadLineFileCreateFailed);
-                    }
-
-                    let mut share_file = File::create(share_line_str)
-                        .map_err(|_| RamenError::PadLineFileCreateFailed)?;
-                    if share_file.write_all(&entropy_line).is_err() {
-                        return Err(RamenError::PadLineFileCreateFailed);
-                    }
-
-                    lines_created = lines_created.saturating_add(1);
-                }
+            let share_page_dir = Path::new(share_line_str)
+                .parent()
+                .ok_or(RamenError::PadDirectoryCreateFailed)?;
+            if fs::create_dir_all(share_page_dir).is_err() {
+                return Err(RamenError::PadDirectoryCreateFailed);
             }
         }
+
+        read_os_entropy_pad_line(&mut entropy_file, &mut entropy_line)?;
+
+        let mut send_file =
+            File::create(send_line_str).map_err(|_| RamenError::PadLineFileCreateFailed)?;
+        if send_file.write_all(&entropy_line).is_err() {
+            return Err(RamenError::PadLineFileCreateFailed);
+        }
+
+        let mut share_file =
+            File::create(share_line_str).map_err(|_| RamenError::PadLineFileCreateFailed)?;
+        if share_file.write_all(&entropy_line).is_err() {
+            return Err(RamenError::PadLineFileCreateFailed);
+        }
+
+        lines_created = lines_created
+            .checked_add(1)
+            .ok_or(RamenError::SessionPadIndexOverflow)?;
     }
+
     Ok(lines_created)
 }
 
@@ -5814,5 +6067,114 @@ mod ramen_otp_tests {
                 .ramen_error_code(),
             140
         );
+    }
+
+    #[test]
+    fn rmn_pad_size_spec_computes_contiguous_totals_and_rejects_zero_and_oversized() {
+        // 1 pad (65,536) + 10 pages (2,560) + 5 lines = 68,101 contiguous lines.
+        let spec = RamenPadSizeSpec::assemble_pad_size_from_hierarchy_counts(0, 1, 10, 5).unwrap();
+        assert_eq!(spec.read_pad_size_total_lines().unwrap(), 68_101);
+        assert_eq!(
+            spec.read_pad_size_last_inclusive_index()
+                .unwrap()
+                .read_pad_index_bytes()
+                .unwrap(),
+            [0, 1, 10, 4]
+        );
+        assert_eq!(
+            spec.read_pad_size_total_files_with_share_copy().unwrap(),
+            136_202
+        );
+        assert_eq!(
+            spec.read_pad_size_logical_bytes_single_copy().unwrap(),
+            68_101 * 128
+        );
+        assert_eq!(
+            spec.read_pad_size_logical_bytes_with_share_copy().unwrap(),
+            68_101 * 256
+        );
+        assert_eq!(
+            spec.read_pad_size_typical_disk_bytes_single_copy().unwrap(),
+            68_101 * 4_096
+        );
+        assert_eq!(
+            spec.read_pad_size_typical_disk_bytes_with_share_copy()
+                .unwrap(),
+            68_101 * 8_192
+        );
+
+        // Zero total lines -> PadSizeSpecInvalid (173).
+        let zero_err =
+            RamenPadSizeSpec::assemble_pad_size_from_hierarchy_counts(0, 0, 0, 0).unwrap_err();
+        assert_eq!(zero_err, RamenError::PadSizeSpecInvalid);
+        assert_eq!(zero_err.ramen_error_code(), 173);
+
+        // Exceeds setup ceiling (1 full padnest_0 = 16,777,216 lines) -> PadSizeExceedsSetupLimit (174).
+        let huge_err =
+            RamenPadSizeSpec::assemble_pad_size_from_hierarchy_counts(1, 0, 0, 0).unwrap_err();
+        assert_eq!(huge_err, RamenError::PadSizeExceedsSetupLimit);
+        assert_eq!(huge_err.ramen_error_code(), 174);
+
+        // Overflow on u64::MAX -> PadSizeExceedsSetupLimit (174).
+        let ovf_err = RamenPadSizeSpec::assemble_pad_size_from_hierarchy_counts(u64::MAX, 0, 0, 0)
+            .unwrap_err();
+        assert_eq!(ovf_err, RamenError::PadSizeExceedsSetupLimit);
+        assert_eq!(ovf_err.ramen_error_code(), 174);
+    }
+
+    #[test]
+    fn rmn_contiguous_pad_generation_fills_page_000_completely_before_page_001() {
+        let tmp = TempDirGuardForTests::create_temp_dir("pad_contiguous_rollover");
+        let send_abs = RamenAbsolutePath::parse_absolute_path_text(
+            tmp.dir_path.join("alice_to_bob_pad").to_str().unwrap(),
+        )
+        .unwrap();
+        let share_abs = RamenAbsolutePath::parse_absolute_path_text(
+            tmp.dir_path
+                .join("share_alice_to_bob_pad")
+                .to_str()
+                .unwrap(),
+        )
+        .unwrap();
+
+        // 1 full page (256 lines) + 4 lines on page_001 = 260 contiguous lines (0..=259).
+        let spec = RamenPadSizeSpec::assemble_pad_size_from_hierarchy_counts(0, 0, 1, 4).unwrap();
+        let last_idx = spec.read_pad_size_last_inclusive_index().unwrap();
+        assert_eq!(last_idx.read_pad_index_bytes().unwrap(), [0, 0, 1, 3]);
+
+        let created =
+            generate_ramen_otp_padset_with_share_copy(&send_abs, &share_abs, last_idx).unwrap();
+        assert_eq!(created, 260);
+
+        // Last line of page_000 (255) and first/last lines of page_001 (0, 3) must exist.
+        let mut line_buf = [0u8; RAMEN_PAD_LINE_SIZE];
+        read_rx_pad_line_nondestructive(
+            &send_abs,
+            RamenPadLineIndex::from_pad_index_bytes([0, 0, 0, 255]),
+            &mut line_buf,
+        )
+        .unwrap();
+        read_rx_pad_line_nondestructive(
+            &send_abs,
+            RamenPadLineIndex::from_pad_index_bytes([0, 0, 1, 0]),
+            &mut line_buf,
+        )
+        .unwrap();
+        read_rx_pad_line_nondestructive(
+            &send_abs,
+            RamenPadLineIndex::from_pad_index_bytes([0, 0, 1, 3]),
+            &mut line_buf,
+        )
+        .unwrap();
+
+        // Line [0, 0, 1, 4] must NOT exist (code 164).
+        let missing_err = read_rx_pad_line_nondestructive(
+            &send_abs,
+            RamenPadLineIndex::from_pad_index_bytes([0, 0, 1, 4]),
+            &mut line_buf,
+        )
+        .unwrap_err();
+        assert_eq!(missing_err, RamenError::PadLineNotFound);
+        assert_eq!(missing_err.ramen_error_code(), 164);
     }
 }

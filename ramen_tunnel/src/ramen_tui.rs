@@ -18,27 +18,30 @@
 //!   UTF-8 input bar, and `Esc` noodle-shop command menu.
 
 use crate::ramen_tunnel::{
-    RAMEN_ABSOLUTE_PATH_MAX_BYTES, RAMEN_ERROR_CODE_MAX_DIGITS, RAMEN_LOCAL_USERS_DIR_NAME,
-    RAMEN_MAX_PEERS, RAMEN_PACKET_SIZE, RAMEN_PAD_LINE_SIZE, RAMEN_PAYLOAD_LEN,
-    RAMEN_PROFILES_DIR_NAME, RAMEN_REMOTE_COLLAB_DIR_NAME, RAMEN_SHARE_DIR_NAME,
+    RAMEN_ABSOLUTE_PATH_MAX_BYTES, RAMEN_DEFAULT_TUI_INFO_RGB, RAMEN_DEFAULT_TUI_INPUT_RGB,
+    RAMEN_DEFAULT_TUI_TEXT_RGB, RAMEN_ERROR_CODE_MAX_DIGITS, RAMEN_LOCAL_USERS_DIR_NAME,
+    RAMEN_MAX_PEERS, RAMEN_PACKET_SIZE, RAMEN_PAD_LINE_SIZE, RAMEN_PAD_LINES_PER_NEST0,
+    RAMEN_PAD_LINES_PER_PAD, RAMEN_PAD_LINES_PER_PAGE, RAMEN_PAD_TYPICAL_FS_BLOCK_BYTES,
+    RAMEN_PAYLOAD_LEN, RAMEN_PROFILES_DIR_NAME, RAMEN_REMOTE_COLLAB_DIR_NAME,
+    RAMEN_SETUP_MAX_LINES_PER_PEER, RAMEN_SETUP_WARN_THRESHOLD_LINES, RAMEN_SHARE_DIR_NAME,
     RAMEN_SOCKET_RECV_BUFFER_BYTES, RAMEN_SOCKET_SEND_BACKOFF_MILLIS,
     RAMEN_SOCKET_SEND_MAX_ATTEMPTS, RamenAbsolutePath, RamenAppConfig, RamenCollaboratorId,
     RamenDeliveryBatch, RamenDisplayName, RamenEndpoint, RamenError, RamenIdentityName,
     RamenIpAddress, RamenIpProtocolFamily, RamenOutboundFrameMeta, RamenPadLineIndex,
-    RamenPeerConfigRecord, RamenPeerRoster, RamenPeerSessionState, RamenProfileWalkAction,
-    RamenResetAction, RamenResetControlDirective, RamenSessionDeliveryEvent,
-    RamenTrafficLightState, RamenTuiColorPalette, RamenUdpPort, append_ramen_error_log_entry,
-    authenticate_and_decode_ramen_packet, build_canonical_receive_pad_path,
-    build_canonical_send_pad_path, build_canonical_share_pad_path, build_default_error_log_path,
-    build_profile_config_toml_path, burn_authenticated_rx_pad_line_and_prune,
-    consume_next_tx_pad_line_destructive, encode_ramen_otp_packet,
-    find_first_available_ramen_pad_index, generate_ramen_otp_padset_with_share_copy,
-    load_ramen_app_config_from_toml, parse_ramen_packet_header_fail_fast,
-    read_current_timestamp_mod_4096_secs, read_rx_pad_line_nondestructive,
-    resolve_current_working_directory, resolve_executable_parent_directory,
-    securely_wipe_and_remove_profile_share_directory, select_nth_profile_directory_from_walk,
-    split_next_utf8_packet_chunk, walk_profile_directories_streaming,
-    write_ramen_app_config_to_toml,
+    RamenPadSizeSpec, RamenPeerConfigRecord, RamenPeerRoster, RamenPeerSessionState,
+    RamenProfileWalkAction, RamenResetAction, RamenResetControlDirective,
+    RamenSessionDeliveryEvent, RamenTrafficLightState, RamenTuiColorPalette, RamenUdpPort,
+    append_ramen_error_log_entry, authenticate_and_decode_ramen_packet,
+    build_canonical_receive_pad_path, build_canonical_send_pad_path,
+    build_canonical_share_pad_path, build_default_error_log_path, build_profile_config_toml_path,
+    burn_authenticated_rx_pad_line_and_prune, consume_next_tx_pad_line_destructive,
+    encode_ramen_otp_packet, find_first_available_ramen_pad_index,
+    generate_ramen_otp_padset_with_share_copy, load_ramen_app_config_from_toml,
+    parse_ramen_packet_header_fail_fast, read_current_timestamp_mod_4096_secs,
+    read_rx_pad_line_nondestructive, resolve_current_working_directory,
+    resolve_executable_parent_directory, securely_wipe_and_remove_profile_share_directory,
+    select_nth_profile_directory_from_walk, split_next_utf8_packet_chunk,
+    walk_profile_directories_streaming, write_ramen_app_config_to_toml,
 };
 
 use crossterm::{
@@ -109,6 +112,10 @@ const RAMEN_VERTICAL_CHAR_CELL_WIDTH: usize = 2;
 /// Static 24-newline spacer used to push previous top-level `--setup` questions
 /// off a standard 24-row terminal without heap allocation or terminal escape codes.
 const RAMEN_SETUP_CLEAR_BLANK_LINES: &str = "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n";
+
+/// Maximum attempts allowed when entering and confirming a peer's outbound pad size
+/// during `--setup` (keeps the interactive confirmation loop strictly bounded).
+const RAMEN_SETUP_PAD_SIZE_MAX_ATTEMPTS: usize = 8;
 
 /// Returns `true` for double-width East Asian / CJK / Kana / Fullwidth codepoints.
 fn is_double_width_cjk_char(ch: char) -> bool {
@@ -434,7 +441,7 @@ fn select_local_user_profile_via_streaming_walk(
         };
     }
 
-    let prompt_label = format!("Choose local-user profile (1..={})", count);
+    let prompt_label = format!("Choose local-user profile (1 to {})", count);
     let choice_str = prompt_setup_line(&prompt_label, "1")?;
     let chosen_1based: usize = match choice_str.parse::<usize>() {
         Ok(n) if (1..=count).contains(&n) => n,
@@ -505,6 +512,309 @@ fn clean_profile_share_directory_or_prompt_on_error(
     }
 }
 
+/// Formats a non-negative `u64` with ASCII comma thousands separators
+/// (for example, `65536` -> `"65,536"`). Uses checked arithmetic and no indexing.
+fn format_ramen_u64_with_commas(value: u64) -> String {
+    let digits = value.to_string();
+    let total_len: usize = digits.len();
+    let extra_commas: usize = total_len.checked_div(3).unwrap_or(0);
+    let mut formatted = String::with_capacity(total_len.saturating_add(extra_commas));
+    for (idx, ch) in digits.chars().enumerate() {
+        if idx > 0 {
+            let remaining: usize = total_len.saturating_sub(idx);
+            if remaining.checked_rem(3) == Some(0) {
+                formatted.push(',');
+            }
+        }
+        formatted.push(ch);
+    }
+    formatted
+}
+
+/// Formats a byte count into a human-readable binary-unit string (`B`, `KiB`, `MiB`, `GiB`)
+/// using checked integer arithmetic only (no floating-point casts).
+fn format_ramen_byte_size_estimate(byte_count: u64) -> String {
+    const ONE_KIB: u64 = 1_024;
+    const ONE_MIB: u64 = 1_048_576;
+    const ONE_GIB: u64 = 1_073_741_824;
+
+    if byte_count < ONE_KIB {
+        return format!("{} B", format_ramen_u64_with_commas(byte_count));
+    }
+    if byte_count < ONE_MIB {
+        let whole: u64 = byte_count.checked_div(ONE_KIB).unwrap_or(0);
+        let rem: u64 = byte_count.checked_rem(ONE_KIB).unwrap_or(0);
+        let tenths: u64 = rem
+            .checked_mul(10)
+            .and_then(|v| v.checked_div(ONE_KIB))
+            .unwrap_or(0);
+        return format!("{}.{} KiB", format_ramen_u64_with_commas(whole), tenths);
+    }
+    if byte_count < ONE_GIB {
+        let whole: u64 = byte_count.checked_div(ONE_MIB).unwrap_or(0);
+        let rem: u64 = byte_count.checked_rem(ONE_MIB).unwrap_or(0);
+        let tenths: u64 = rem
+            .checked_mul(10)
+            .and_then(|v| v.checked_div(ONE_MIB))
+            .unwrap_or(0);
+        return format!("{}.{} MiB", format_ramen_u64_with_commas(whole), tenths);
+    }
+    let whole: u64 = byte_count.checked_div(ONE_GIB).unwrap_or(0);
+    let rem: u64 = byte_count.checked_rem(ONE_GIB).unwrap_or(0);
+    let tenths: u64 = rem
+        .checked_mul(10)
+        .and_then(|v| v.checked_div(ONE_GIB))
+        .unwrap_or(0);
+    format!("{}.{} GiB", format_ramen_u64_with_commas(whole), tenths)
+}
+
+/// Strictly parses an unsigned base-10 integer (`0..=u64::MAX`) from user setup input.
+/// Rejects empty strings, signs, and non-ASCII-digit characters.
+fn parse_setup_u64_non_negative(raw_text: &str) -> Result<u64, RamenError> {
+    let trimmed: &str = raw_text.trim();
+    let bytes: &[u8] = trimmed.as_bytes();
+    if bytes.is_empty() || !bytes.iter().all(|b| b.is_ascii_digit()) {
+        #[cfg(debug_assertions)]
+        eprintln!(
+            "RMN-{}: parse_setup_u64_non_negative rejected {:?}",
+            RamenError::PadSizeSpecInvalid.ramen_error_code(),
+            raw_text
+        );
+        return Err(RamenError::PadSizeSpecInvalid);
+    }
+    trimmed.parse::<u64>().map_err(|_| {
+        #[cfg(debug_assertions)]
+        eprintln!(
+            "RMN-{}: parse_setup_u64_non_negative overflowed on {:?}",
+            RamenError::PadSizeExceedsSetupLimit.ramen_error_code(),
+            raw_text
+        );
+        RamenError::PadSizeExceedsSetupLimit
+    })
+}
+
+/// Guides the user through sizing one collaborator's outbound OTP padset during
+/// `--setup` using the additive 4-level hierarchy (`padnest_0`, `pads`, `pages`,
+/// `extra lines`), showing realistic one-year instant-messenger usage estimates,
+/// raw vs. filesystem disk-block costs, and a mandatory confirmation screen before
+/// any pad files are written.
+///
+/// ## Project Context
+/// Every OTP line is stored as its own 128-byte file (`line_NNN`) in a strictly
+/// contiguous big-endian sequence (`0..total_lines`), and `--setup` writes both
+/// the local send pad and a `share/` handoff copy. On typical 4 KiB-block
+/// filesystems, each 128-byte file consumes 4 KiB of disk space plus one inode.
+/// Confirming totals up front—and defaulting confirmation to `"no"` above
+/// `RAMEN_SETUP_WARN_THRESHOLD_LINES` (1 full pad)—prevents accidental
+/// multi-gigabyte or inode-exhausting pad generation while reminding the user
+/// that fresh padsets can always be generated and shared later.
+fn prompt_and_confirm_peer_pad_size_spec(
+    out: &mut io::Stdout,
+    peer_name_str: &str,
+) -> Result<RamenPadSizeSpec, RamenError> {
+    let block_label = format_ramen_byte_size_estimate(RAMEN_PAD_TYPICAL_FS_BLOCK_BYTES);
+
+    for _attempt in 0..RAMEN_SETUP_PAD_SIZE_MAX_ATTEMPTS {
+        if out
+            .write_all(RAMEN_SETUP_CLEAR_BLANK_LINES.as_bytes())
+            .is_err()
+            || writeln!(
+                out,
+                "=== Outbound One-Time Pad Size (messages you can send to {peer}) ===\n\
+                 Each UDP packet (up to 94 ASCII or 31 Japanese chars) burns 1 line file ({line_b} B).\
+                 Longer messages split across multiple lines. Every level below is ADDITIVE and\
+                 fills contiguously (256 lines/page, 256 pages/pad, 256 pads/padnest_0).\n\n\
+                 ONE-YEAR INSTANT-MESSENGER GUIDE (outbound to {peer}; local+share/ = 2 copies):\n\
+                Page/Pad   Lines                               Memory Raw vs Disk Memory\n\
+                1  pg =     256 (quick test / short session)   64 KiB raw |  ~2 MiB disk\n\
+                32 pg =   8,192 (~22 packets/day for 1 year)   ~2 MiB raw | ~64 MiB disk\n\
+                64 pg =  16,384 (~45 packets/day; recommended) ~4 MiB raw | ~128 MiB disk\n\
+                128 pg=  32,768 (~90 packets/day for 1 year)   ~8 MiB raw | ~256 MiB disk\n\
+                1 Pad =  65,536 (~180 packets/day; heavy use) ~16 MiB raw | ~512 MiB disk\n\n\
+                 NOTE ON DISK SIZE & SHARING:\n\
+                 - Each 128 B line is a file; on typical {block_sz}-block filesystems, disk usage\
+                   is ~32x larger than the raw key bytes, and setup writes 2 copies (local + share/).\n\
+                 - Do not oversize up front: a fresh padset can always be generated and shared later.\n\
+                 - Press Enter on any prompt below to accept the recommended default.\n",
+                peer = peer_name_str,
+                line_b = RAMEN_PAD_LINE_SIZE,
+                block_sz = block_label,
+            )
+            .is_err()
+        {
+            return Err(RamenError::SetupStdoutWriteFailed);
+        }
+
+        let nest0_prompt = format!(
+            "Full padnest_0 units ({} lines each; 0 strongly recommended)",
+            format_ramen_u64_with_commas(RAMEN_PAD_LINES_PER_NEST0)
+        );
+        let pad_prompt = format!(
+            "Full pads ({} lines = 256 pages each)",
+            format_ramen_u64_with_commas(RAMEN_PAD_LINES_PER_PAD)
+        );
+        let page_prompt = format!(
+            "Additional pages ({} lines each; 64 = ~1 yr moderate, 1 = quick test)",
+            format_ramen_u64_with_commas(RAMEN_PAD_LINES_PER_PAGE)
+        );
+
+        let nest0_str = prompt_setup_line(&nest0_prompt, "0")?;
+        let pad_str = prompt_setup_line(&pad_prompt, "0")?;
+        let page_str = prompt_setup_line(&page_prompt, "64")?;
+        let line_str = prompt_setup_line("Additional single lines (1 line each)", "0")?;
+
+        let parsed_counts = (
+            parse_setup_u64_non_negative(&nest0_str),
+            parse_setup_u64_non_negative(&pad_str),
+            parse_setup_u64_non_negative(&page_str),
+            parse_setup_u64_non_negative(&line_str),
+        );
+        let (nest0_count, pad_count, page_count, extra_line_count) = match parsed_counts {
+            (Ok(n0), Ok(pd), Ok(pg), Ok(ln)) => (n0, pd, pg, ln),
+            _ => {
+                if writeln!(
+                    out,
+                    "\nInvalid number entered. Please enter non-negative whole numbers (0, 1, 2, ...)."
+                )
+                .is_err()
+                {
+                    return Err(RamenError::SetupStdoutWriteFailed);
+                }
+                let _ack = prompt_setup_line("Press Enter to re-enter pad size", "")?;
+                continue;
+            }
+        };
+
+        let spec = match RamenPadSizeSpec::assemble_pad_size_from_hierarchy_counts(
+            nest0_count,
+            pad_count,
+            page_count,
+            extra_line_count,
+        ) {
+            Ok(valid_spec) => valid_spec,
+            Err(RamenError::PadSizeSpecInvalid) => {
+                if writeln!(
+                    out,
+                    "\nTotal pad size cannot be 0 lines. Please enter at least 1 line (or 1 page)."
+                )
+                .is_err()
+                {
+                    return Err(RamenError::SetupStdoutWriteFailed);
+                }
+                let _ack = prompt_setup_line("Press Enter to re-enter pad size", "")?;
+                continue;
+            }
+            Err(RamenError::PadSizeExceedsSetupLimit) => {
+                if writeln!(
+                    out,
+                    "\nRequested size exceeds the per-peer safety limit of {} lines (16 full pads,\n\
+                     or {} files including the share/ copy) to protect disk blocks and filesystem\n\
+                     inodes. Please choose a smaller size—you can always share a fresh padset later.",
+                    format_ramen_u64_with_commas(RAMEN_SETUP_MAX_LINES_PER_PEER),
+                    format_ramen_u64_with_commas(RAMEN_SETUP_MAX_LINES_PER_PEER.saturating_mul(2))
+                )
+                .is_err()
+                {
+                    return Err(RamenError::SetupStdoutWriteFailed);
+                }
+                let _ack = prompt_setup_line("Press Enter to re-enter pad size", "")?;
+                continue;
+            }
+            Err(other_err) => return Err(other_err),
+        };
+
+        let total_lines: u64 = spec.read_pad_size_total_lines()?;
+        let total_files: u64 = spec.read_pad_size_total_files_with_share_copy()?;
+        let logical_single: u64 = spec.read_pad_size_logical_bytes_single_copy()?;
+        let logical_both: u64 = spec.read_pad_size_logical_bytes_with_share_copy()?;
+        let disk_single: u64 = spec.read_pad_size_typical_disk_bytes_single_copy()?;
+        let disk_both: u64 = spec.read_pad_size_typical_disk_bytes_with_share_copy()?;
+        let [end_nest0, end_pad, end_page, end_line] = spec
+            .read_pad_size_last_inclusive_index()?
+            .read_pad_index_bytes()?;
+
+        let approx_per_day: u64 = total_lines.checked_div(365).unwrap_or(0);
+        let yearly_pace_note: String = if approx_per_day == 0 {
+            String::from("< 1 packet/day over 1 year (good for testing or brief sessions)")
+        } else {
+            format!(
+                "~{} packets/day for 1 full year",
+                format_ramen_u64_with_commas(approx_per_day)
+            )
+        };
+
+        let is_large_padset: bool = total_lines > RAMEN_SETUP_WARN_THRESHOLD_LINES;
+
+        if out
+            .write_all(RAMEN_SETUP_CLEAR_BLANK_LINES.as_bytes())
+            .is_err()
+            || writeln!(
+                out,
+                "=== Confirm Outbound Pad Size for {peer} ===\n\n\
+                 Selected breakdown:  {n0} padnest_0 + {pd} pad(s) + {pg} page(s) + {ln} line(s)\n\
+                 Total lines/packets: {total_lines}  ({pace})\n\
+                 Contiguous range:    padnest_0_000/pad_000/page_000/line_000\n\
+                                   -> padnest_0_{en0:03}/pad_{epd:03}/page_{epg:03}/line_{eln:03}\n\
+                 Files to write now:  {total_files} files ({total_lines} local send + {total_lines} share copy)\n\
+                 Raw key data:        {raw_one} per copy  ({raw_two} total while share/ exists)\n\
+                 Est. disk ({blk_sz} blocks): ~{disk_one} per copy  (~{disk_two} total while share/ exists)\n",
+                peer = peer_name_str,
+                n0 = format_ramen_u64_with_commas(nest0_count),
+                pd = format_ramen_u64_with_commas(pad_count),
+                pg = format_ramen_u64_with_commas(page_count),
+                ln = format_ramen_u64_with_commas(extra_line_count),
+                total_lines = format_ramen_u64_with_commas(total_lines),
+                pace = yearly_pace_note,
+                en0 = end_nest0,
+                epd = end_pad,
+                epg = end_page,
+                eln = end_line,
+                total_files = format_ramen_u64_with_commas(total_files),
+                raw_one = format_ramen_byte_size_estimate(logical_single),
+                raw_two = format_ramen_byte_size_estimate(logical_both),
+                blk_sz = block_label,
+                disk_one = format_ramen_byte_size_estimate(disk_single),
+                disk_two = format_ramen_byte_size_estimate(disk_both),
+            )
+            .is_err()
+        {
+            return Err(RamenError::SetupStdoutWriteFailed);
+        }
+
+        if is_large_padset
+            && writeln!(
+                out,
+                "WARNING: This padset is larger than 1 full pad ({} lines).\n\
+                 Generating and handing off {} individual files will consume substantial\n\
+                 disk blocks/inodes and take noticeably longer. Remember that you can start\n\
+                 smaller (such as 64 pages or 1 pad) and share a fresh padset anytime.\n",
+                format_ramen_u64_with_commas(RAMEN_SETUP_WARN_THRESHOLD_LINES),
+                format_ramen_u64_with_commas(total_files)
+            )
+            .is_err()
+        {
+            return Err(RamenError::SetupStdoutWriteFailed);
+        }
+
+        let confirm_default: &str = if is_large_padset { "no" } else { "yes" };
+        let confirm_answer = prompt_setup_line(
+            "Proceed and generate this padset? (yes / no to re-enter)",
+            confirm_default,
+        )?;
+        if confirm_answer.eq_ignore_ascii_case("yes") || confirm_answer.eq_ignore_ascii_case("y") {
+            return Ok(spec);
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    eprintln!(
+        "RMN-{}: prompt_and_confirm_peer_pad_size_spec exhausted {} attempts",
+        RamenError::SetupPadSizeRetryBudgetExhausted.ramen_error_code(),
+        RAMEN_SETUP_PAD_SIZE_MAX_ATTEMPTS
+    );
+    Err(RamenError::SetupPadSizeRetryBudgetExhausted)
+}
+
 /// Interactive Q&A bootstrap wizard (`--setup`): creates a self-contained
 /// `profiles/local_users/<self>/` directory containing `ramen.toml`, outbound
 /// send pads (`<self>_to_<peer>_pad`), handoff copies inside
@@ -550,15 +860,22 @@ fn run_ramen_interactive_setup_wizard() -> Result<(), RamenError> {
         || writeln!(
             out,
             "=== Setup: Ramen Text Tunnel (OTP-UDP) ===\n\
-             \n\
+            \n\
+            - \"TUI\" stands for Text-User-Interface. The terminal will be your 'window.'\n\
+            - You can hand-create and manage the config-toml file and pad any time\n\
+            as you like. This setup Wizard is just a support tool.\n
+            \n\
              Where should this local-user profile be stored?\n\
-               [1] Executable parent directory (default; auto-discovered on boot): {exe}\n\
-               [2] Current working directory (survives `cargo clean`):             {cwd}\n\
+               [1] Executable parent directory (default; auto-discovered on boot):\n{exe}\n\
+               [2] Current working directory (survives `cargo clean`):\n{cwd}\n\
                [3] Custom absolute path\n\
              \n\
-             Note: Only option [1] is searched automatically on boot without `--user-profile`.\n\
-             If you choose [2] or [3], launch with `--user-profile <ABS_PATH>` (or move the\n\
-             profile directory into {exe}/{profiles}/{local_users}/ later).\n",
+             Note:\n\
+             Only option [1] is searched automatically on boot without `--user-profile`.\n\
+             If you choose [2] or [3], you will need to launch with\n\
+             `--user-profile <ABS_PATH>`\n\
+             Your option [1] location is: {exe}/{profiles}/{local_users}/\n\
+             \n",
             exe = exe_parent_str,
             cwd = cwd_display,
             profiles = RAMEN_PROFILES_DIR_NAME,
@@ -608,7 +925,7 @@ fn run_ramen_interactive_setup_wizard() -> Result<(), RamenError> {
     let self_name = RamenIdentityName::parse_identity_name_text(&self_name_str)?;
 
     let self_display_str = prompt_setup_line(
-        "Your TUI display name (UTF-8 / Kanji allowed; Enter to use ASCII name)",
+        "Your TUI display name (UTF-8 / Kanji allowed; Enter to use ASCII name)\n",
         &self_name_str,
     )?;
     let self_display_name = RamenDisplayName::parse_display_name_text(&self_display_str)?;
@@ -639,78 +956,81 @@ fn run_ramen_interactive_setup_wizard() -> Result<(), RamenError> {
 
     // --- Section 3: Synchronized collaborator ID ---
     if out
+            .write_all(RAMEN_SETUP_CLEAR_BLANK_LINES.as_bytes())
+            .is_err()
+            || writeln!(
+                out,
+                "=== Synchronized Collaborator ID (1 to 15) ===\n\
+                 Each person in your group must pick a DIFFERENT number from 1 to 15\n\
+                 and share it with their collaborators alongside their IP and UDP port.\n\
+                 - Your ID here (self_id) is sent inside packet headers so peers know which pad to use.\n\
+                 - Your collaborators must enter THIS EXACT NUMBER as your ID in their setup\n\
+                   (otherwise incoming packets will be dropped as unknown sender, RMN-31).\n"
+            )
+            .is_err()
+        {
+            return Err(RamenError::SetupStdoutWriteFailed);
+        }
+
+    let self_id_str = prompt_setup_line("Your unique collaborator ID (1 to 15)", "1")?;
+    let self_id = RamenCollaboratorId::parse_collaborator_id_decimal_text(&self_id_str)?;
+
+    // --- Section 4: Local network settings (THIS machine only) ---
+    if out
         .write_all(RAMEN_SETUP_CLEAR_BLANK_LINES.as_bytes())
         .is_err()
         || writeln!(
             out,
-            "=== Synchronized Collaborator ID (1..=15) ===\n\
-             Each person in your group must pick a DIFFERENT number from 1 to 15\n\
-             and share it with their collaborators alongside their IP and UDP port.\n\
-             - Your ID here (self_id) is sent inside packet headers so peers know which pad to use.\n\
-             - Your collaborators must enter THIS EXACT NUMBER as your ID in their setup\n\
-               (otherwise incoming packets will be dropped as unknown sender, RMN-31).\n"
+            "=== Local Network Settings (This Machine Only) ===\n\
+                 These settings control which local network interface and UDP port\n\
+                 Ramen listens on here. (You will enter remote collaborators next.)\n"
         )
         .is_err()
     {
         return Err(RamenError::SetupStdoutWriteFailed);
     }
 
-    let self_id_str = prompt_setup_line("Your unique collaborator ID (1..=15)", "1")?;
-    let self_id = RamenCollaboratorId::parse_collaborator_id_decimal_text(&self_id_str)?;
-
-    // --- Section 4: Network settings (IP family + local bind IP + local UDP port) ---
-    if out
-        .write_all(RAMEN_SETUP_CLEAR_BLANK_LINES.as_bytes())
-        .is_err()
-        || writeln!(out, "=== Local Network Settings ===\n").is_err()
-    {
-        return Err(RamenError::SetupStdoutWriteFailed);
-    }
-
-    let ip_type_str = prompt_setup_line("IP version for this profile (ipv6 / ipv4)", "ipv6")?;
+    let ip_type_str = prompt_setup_line("IP version for this profile (ipv6 or ipv4)", "ipv6")?;
     let ip_family = RamenIpProtocolFamily::parse_ip_type_text(&ip_type_str)?;
 
-    // Sub-questions: stay beneath IP version selection and network note.
+    // Sub-questions: stay beneath IP version selection and local-binding guidance only.
     match ip_family {
-        RamenIpProtocolFamily::Ipv6 => {
-            if writeln!(
-                out,
-                "\nNETWORK BINDING NOTE (Direct IPv6 UDP Tunnel):\n\
-                 - Use :: (default) to listen on all local IPv6 interfaces.\n\
-                 - Share your global IPv6 address (starts with 2... or 3..., NOT fe80:: link-local)\n\
-                   with your collaborators (check with `ip -6 addr show scope global`).\n\
-                 - Ensure your host and router firewalls allow inbound UDP on your chosen port.\n\
-                 - Use ::1 only for same-machine loopback testing.\n"
-            )
-            .is_err()
-            {
-                return Err(RamenError::SetupStdoutWriteFailed);
+            RamenIpProtocolFamily::Ipv6 => {
+                if writeln!(
+                    out,
+                    "\nLOCAL LISTEN ADDRESS (on THIS machine):\n\
+                     - Press Enter to keep :: (recommended; listens on all local IPv6 interfaces).\n\
+                     - Use ::1 only if you are testing both ends on this same machine.\n\
+                     - Do NOT enter a remote collaborator's IP here.\n"
+                )
+                .is_err()
+                {
+                    return Err(RamenError::SetupStdoutWriteFailed);
+                }
+            }
+            RamenIpProtocolFamily::Ipv4 => {
+                if writeln!(
+                    out,
+                    "\nLOCAL LISTEN ADDRESS (on THIS machine):\n\
+                     - Press Enter to keep 0.0.0.0 (recommended; listens on all local IPv4 interfaces).\n\
+                     - Use 127.0.0.1 only if you are testing both ends on this same machine.\n\
+                     - Do NOT enter your router's public IP or a remote collaborator's IP here.\n"
+                )
+                .is_err()
+                {
+                    return Err(RamenError::SetupStdoutWriteFailed);
+                }
             }
         }
-        RamenIpProtocolFamily::Ipv4 => {
-            if writeln!(
-                out,
-                "\nNETWORK BINDING NOTE (IPv4 UDP Tunnel):\n\
-                 - Use 0.0.0.0 (default) to listen on all local IPv4 interfaces.\n\
-                 - Do NOT enter your router's public Wide Area Network IP here unless assigned\n\
-                   directly to this machine's interface.\n\
-                 - Use 127.0.0.1 only for same-machine loopback testing.\n"
-            )
-            .is_err()
-            {
-                return Err(RamenError::SetupStdoutWriteFailed);
-            }
-        }
-    }
 
     let (self_ip_prompt, self_ip_default) = match ip_family {
-        RamenIpProtocolFamily::Ipv6 => ("Your local socket bind IPv6", "::"),
-        RamenIpProtocolFamily::Ipv4 => ("Your local socket bind IPv4", "0.0.0.0"),
+        RamenIpProtocolFamily::Ipv6 => ("Local listen IPv6 on THIS machine", "::"),
+        RamenIpProtocolFamily::Ipv4 => ("Local listen IPv4 on THIS machine", "0.0.0.0"),
     };
     let self_ip_str = prompt_setup_line(self_ip_prompt, self_ip_default)?;
     let self_ip = RamenIpAddress::parse_ip_text_for_family(ip_family, &self_ip_str)?;
 
-    let self_port_str = prompt_setup_line("Your local UDP port", "41001")?;
+    let self_port_str = prompt_setup_line("Local UDP port THIS machine listens on", "41001")?;
     let self_port = RamenUdpPort::parse_udp_port_decimal_text(&self_port_str)?;
     let self_endpoint = RamenEndpoint::assemble_validated_endpoint(self_ip, self_port)?;
 
@@ -723,7 +1043,7 @@ fn run_ramen_interactive_setup_wizard() -> Result<(), RamenError> {
         return Err(RamenError::SetupStdoutWriteFailed);
     }
 
-    let peer_count_str = prompt_setup_line("Number of remote collaborators (1..=8)", "1")?;
+    let peer_count_str = prompt_setup_line("Number of remote collaborators (1 to 8)", "1")?;
     let peer_count: usize = match peer_count_str.parse::<usize>() {
         Ok(n) if (1..=RAMEN_MAX_PEERS).contains(&n) => n,
         _ => return Err(RamenError::ConfigPeerCountInvalid),
@@ -739,9 +1059,17 @@ fn run_ramen_interactive_setup_wizard() -> Result<(), RamenError> {
             .is_err()
             || writeln!(
                 out,
-                "=== Remote Collaborator #{} of {} ===\n\
-                 Enter the name, synchronized collaborator ID (must match their self_id),\n\
-                 IP address, and UDP port for this collaborator.\n",
+                "=== Remote Collaborator #{} of {} ===\n\n\
+                     Enter details for the REMOTE collaborator who you will send packets TO:\n\
+                     - their name,\n\
+                     - their synchronized-ID,\n\
+                     - their reachable IP address, and\n\
+                     - the UDP port THEY listen on.\n\n\
+                     Your self-ID and their remote-collaborator-ID are in the same system\n\
+                     of synchronized Unique-IDs: Each participant on the remote 'team'\n\
+                     has one unique-ID, so what you enter as their peer/collaborator ID'\n\
+                     must be the same as what they used as their self_id in their setup\n\
+                     (and in their config TOML-file).\n",
                 peer_idx, peer_count
             )
             .is_err()
@@ -753,7 +1081,7 @@ fn run_ramen_interactive_setup_wizard() -> Result<(), RamenError> {
         let peer_name = RamenIdentityName::parse_identity_name_text(&peer_name_str)?;
 
         let peer_display_str = prompt_setup_line(
-            "Collaborator TUI display name (UTF-8 / Kanji allowed; Enter to use ASCII name)",
+            "\nCollaborator TUI display name (Kana/Kanji/UTF-8 allowed;\nLeave blank (Empty-Enter) to use ASCII name for TUI-Display)",
             &peer_name_str,
         )?;
         let peer_display_name = RamenDisplayName::parse_display_name_text(&peer_display_str)?;
@@ -761,17 +1089,17 @@ fn run_ramen_interactive_setup_wizard() -> Result<(), RamenError> {
         let suggested_id: usize = peer_idx.saturating_add(1);
         let default_id_str = format!("{}", suggested_id);
         let peer_id_str = prompt_setup_line(
-            "Collaborator synchronized ID (1..=15; must match their self_id)",
+            "\nCollaborator synchronized ID (1 to 15;\n This must match the 'self_id' that they setup with.)",
             &default_id_str,
         )?;
         let peer_id = RamenCollaboratorId::parse_collaborator_id_decimal_text(&peer_id_str)?;
 
         let peer_ip_prompt = match ip_family {
             RamenIpProtocolFamily::Ipv6 => {
-                "Collaborator remote global IPv6 (without brackets, for example 2001:db8::2)"
+                "Collaborator remote global IPv6 (their address, without brackets, e.g. 2001:db8::2)"
             }
             RamenIpProtocolFamily::Ipv4 => {
-                "Collaborator remote IPv4 (their public Internet IP, VPN IP, or LAN IP)"
+                "Collaborator remote IPv4 (their public Internet, VPN, or LAN address)"
             }
         };
         let peer_ip_str = prompt_setup_line(peer_ip_prompt, "")?;
@@ -779,7 +1107,10 @@ fn run_ramen_interactive_setup_wizard() -> Result<(), RamenError> {
 
         let suggested_port: usize = 41001usize.saturating_add(peer_idx);
         let default_port_str = format!("{}", suggested_port);
-        let peer_port_str = prompt_setup_line("Collaborator remote UDP port", &default_port_str)?;
+        let peer_port_str = prompt_setup_line(
+            "\nCollaborator remote UDP port (the port THEY listen on)",
+            &default_port_str,
+        )?;
         let peer_port = RamenUdpPort::parse_udp_port_decimal_text(&peer_port_str)?;
         let peer_endpoint = RamenEndpoint::assemble_validated_endpoint(peer_ip, peer_port)?;
 
@@ -820,22 +1151,31 @@ fn run_ramen_interactive_setup_wizard() -> Result<(), RamenError> {
             validate_setup_path_or_explain_constant("peer_share_pad_path", &share_candidate)?;
         let share_pad_path = build_canonical_share_pad_path(&profile_dir, &self_name, &peer_name)?;
 
-        let pages_str = prompt_setup_line(
-            "Pages to generate for your SEND pad + share copy (1..=16; 1 page = 256 messages)",
-            "1",
-        )?;
-        let pages: u8 = match pages_str.parse::<u8>() {
-            Ok(p) if (1..=16).contains(&p) => p,
-            _ => 1,
-        };
-        let bounds = RamenPadLineIndex::from_pad_index_bytes([0, 0, pages.saturating_sub(1), 255]);
+        let pad_size_spec = prompt_and_confirm_peer_pad_size_spec(&mut out, &peer_name_str)?;
+        let expected_lines: u64 = pad_size_spec.read_pad_size_total_lines()?;
+        let expected_files: u64 = pad_size_spec.read_pad_size_total_files_with_share_copy()?;
+        let bounds: RamenPadLineIndex = pad_size_spec.read_pad_size_last_inclusive_index()?;
+
+        if writeln!(
+            out,
+            "\n  Generating {} lines ({} files total) for {}...",
+            format_ramen_u64_with_commas(expected_lines),
+            format_ramen_u64_with_commas(expected_files),
+            peer_name_str
+        )
+        .is_err()
+            || out.flush().is_err()
+        {
+            return Err(RamenError::SetupStdoutWriteFailed);
+        }
+
         let lines =
             generate_ramen_otp_padset_with_share_copy(&send_pad_path, &share_pad_path, bounds)?;
 
         if writeln!(
             out,
             "  Created {} lines in:\n    local send: {}\n    share copy: {}",
-            lines,
+            format_ramen_u64_with_commas(lines),
             send_pad_path.read_absolute_path_str()?,
             share_pad_path.read_absolute_path_str()?
         )
@@ -881,46 +1221,76 @@ fn run_ramen_interactive_setup_wizard() -> Result<(), RamenError> {
     write_ramen_app_config_to_toml(&target_cfg_path, &app_config)?;
 
     // --- Section 6: Final summary & handoff instructions ---
+    let ip_sharing_and_firewall_note: &str = match ip_family {
+        RamenIpProtocolFamily::Ipv6 => {
+            "  - Your global IPv6 address (starts with 2... or 3..., NOT fe80:: link-local;\n\
+                     check with: ip -6 addr show scope global)\n\
+                   - Firewall: allow inbound UDP on your listening port on your host and router firewalls."
+        }
+        RamenIpProtocolFamily::Ipv4 => {
+            "  - Your reachable IPv4 address (public Internet IP, VPN IP, or LAN IP)\n\
+                   - Firewall: allow inbound UDP on your listening port (and port-forward if behind NAT)."
+        }
+    };
+
+    // TODO: The text here and next are too big for TUI, have a 'press enter to continue' after TIP: TUI colors (tui_info_rgb, tui_text_rgb, tui_input_rgb) and UTF-8 display names can be customized anytime by editing ramen.toml..
+
     if out
         .write_all(RAMEN_SETUP_CLEAR_BLANK_LINES.as_bytes())
         .is_err()
         || writeln!(
             out,
             "=== Saved {} ===\n\n\
-            YOUR VALUES TO SHARE WITH COLLABORATORS:\n\
-                           - Collaborator ASCII name: {}\n\
-                           - Collaborator ID:         {}  (peers must enter this exact ID for you)\n\
-                           - UDP port:                {}\n\
-                           - Your reachable IP address\n\n\
-                         TIP: TUI colors (tui_info_rgb, tui_text_rgb, tui_input_rgb) and UTF-8 display\n\
-                         names can be customized anytime by editing ramen.toml.\n\n\
-             IMPORTANT FOREWARNING (OTP BURN POLICY):\n\
-               Share the pad copies inside {}/{}/ with your collaborators BEFORE booting Ramen.\n\
-               On startup, Ramen automatically zero-overwrites and deletes {}/{}/\n\
-               before starting any OTP network process.\n\n\
-             HANDOFF INSTRUCTIONS:",
+                 YOUR VALUES TO SHARE WITH COLLABORATORS:\n\
+                   - Collaborator ASCII name: {}\n\
+                   - Collaborator ID:         {}  (peers must enter this exact ID for you)\n\
+                   - Listening UDP port:      {}\n\
+                 {}\n\n\
+                 TIP: TUI colors (tui_info_rgb, tui_text_rgb, tui_input_rgb) and UTF-8 display\n\
+                 names can be customized anytime by editing ramen.toml.\n",
             target_cfg_path.read_absolute_path_str()?,
             self_name_str,
             self_id_str,
             self_port_str,
-            profile_dir.read_absolute_path_str()?,
-            RAMEN_SHARE_DIR_NAME,
-            profile_dir.read_absolute_path_str()?,
-            RAMEN_SHARE_DIR_NAME
+            ip_sharing_and_firewall_note
         )
         .is_err()
     {
         return Err(RamenError::SetupStdoutWriteFailed);
     }
 
+    let _continue_ack =
+        prompt_setup_line("Press Enter to proceed to pad-handoff instructions", "")?;
+
+    if out
+            .write_all(RAMEN_SETUP_CLEAR_BLANK_LINES.as_bytes())
+            .is_err()
+            || writeln!(
+                out,
+                "=== Pad Handoff Instructions ===\n\n\
+                 IMPORTANT FOREWARNING (OTP BURN POLICY):\n\
+                   Share the pad copies inside {}/{}/ with your collaborators BEFORE booting Ramen.\n\
+                   On startup, Ramen automatically zero-overwrites and deletes {}/{}/\n\
+                   before starting any OTP network process.\n\n\
+                 HANDOFF INSTRUCTIONS:",
+                profile_dir.read_absolute_path_str()?,
+                RAMEN_SHARE_DIR_NAME,
+                profile_dir.read_absolute_path_str()?,
+                RAMEN_SHARE_DIR_NAME
+            )
+            .is_err()
+        {
+            return Err(RamenError::SetupStdoutWriteFailed);
+        }
+
     for (peer_name, share_path, recv_path) in share_handoff_notes.iter() {
         if writeln!(
             out,
             "  With {}:\n\
-             \x20   - Give {} the share copy at:\n\
+             \x20   - Give {} the share copy at:\
              \x20       {}\n\
              \x20     ({} saves it inside their profile at remote_collab/{}/{}_to_{}_pad/)\n\
-             \x20   - Place the pad {} gives you at:\n\
+             \x20   - Place the pad {} gives you at:\
              \x20       {}",
             peer_name,
             peer_name,
@@ -1676,10 +2046,10 @@ impl RamenTuiRuntime {
     fn poll_all_peer_escrows(&mut self, now_millis: u64) {
         let peer_count: usize = self.peer_sessions.len();
         for peer_slot in 0..peer_count {
-            let poll_result = match self.peer_sessions.get_mut(peer_slot) {
-                Some(session) => Some(session.poll_expired_escrow_packets(now_millis)),
-                None => None,
-            };
+            let poll_result = self
+                .peer_sessions
+                .get_mut(peer_slot)
+                .map(|session| session.poll_expired_escrow_packets(now_millis));
             match poll_result {
                 Some(Ok(batch)) => {
                     if batch.read_delivery_batch_len() > 0 {
@@ -1830,7 +2200,7 @@ impl RamenTuiRuntime {
             Ok(rgb) => rgb,
             Err(err) => {
                 self.record_runtime_error(err, "render_lane_rgb");
-                (80, 215, 95)
+                RAMEN_DEFAULT_TUI_TEXT_RGB
             }
         };
         let (info_r, info_g, info_b): (u8, u8, u8) = match self
@@ -1841,7 +2211,7 @@ impl RamenTuiRuntime {
             Ok(rgb) => rgb,
             Err(err) => {
                 self.record_runtime_error(err, "render_info_rgb");
-                (28, 130, 42)
+                RAMEN_DEFAULT_TUI_INFO_RGB
             }
         };
         let (input_r, input_g, input_b): (u8, u8, u8) = match self
@@ -1852,7 +2222,7 @@ impl RamenTuiRuntime {
             Ok(rgb) => rgb,
             Err(err) => {
                 self.record_runtime_error(err, "render_input_rgb");
-                (195, 130, 60)
+                RAMEN_DEFAULT_TUI_INPUT_RGB
             }
         };
 
@@ -2515,5 +2885,35 @@ mod ramen_tui_tests {
             RamenVerticalLane::compute_cell_style(&head_cell, 5_000, settled_rgb).fg,
             Some(Color::Rgb(255, 255, 185))
         );
+    }
+
+    #[test]
+    fn rmn_setup_number_and_byte_size_formatters_render_accurately() {
+        assert_eq!(format_ramen_u64_with_commas(0), "0");
+        assert_eq!(format_ramen_u64_with_commas(256), "256");
+        assert_eq!(format_ramen_u64_with_commas(65_536), "65,536");
+        assert_eq!(format_ramen_u64_with_commas(1_048_576), "1,048,576");
+
+        assert_eq!(format_ramen_byte_size_estimate(128), "128 B");
+        assert_eq!(format_ramen_byte_size_estimate(4_096), "4.0 KiB");
+        assert_eq!(format_ramen_byte_size_estimate(65_536 * 128), "8.0 MiB");
+        assert_eq!(format_ramen_byte_size_estimate(65_536 * 4_096), "256.0 MiB");
+        assert_eq!(format_ramen_byte_size_estimate(262_144 * 4_096), "1.0 GiB");
+    }
+
+    #[test]
+    fn rmn_parse_setup_u64_non_negative_accepts_digits_and_rejects_invalid_with_code_173() {
+        assert_eq!(parse_setup_u64_non_negative("0").unwrap(), 0);
+        assert_eq!(parse_setup_u64_non_negative(" 64 ").unwrap(), 64);
+
+        for bad in ["", "   ", "-1", "+1", "12a", "1.5"] {
+            let err = parse_setup_u64_non_negative(bad).unwrap_err();
+            assert_eq!(err, RamenError::PadSizeSpecInvalid);
+            assert_eq!(err.ramen_error_code(), 173);
+        }
+
+        let ovf_err = parse_setup_u64_non_negative("99999999999999999999999999").unwrap_err();
+        assert_eq!(ovf_err, RamenError::PadSizeExceedsSetupLimit);
+        assert_eq!(ovf_err.ramen_error_code(), 174);
     }
 }

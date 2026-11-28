@@ -9,12 +9,29 @@
 //!   `--help`, interactive `--setup` wizard, and UDP thread wiring.
 
 /*
+
+麺 = Noodles (men)
+"Are you awake?" or "Did you wake up?"
+(a polite way to ask in Japanese, often used by hotel staff, caregivers, or hosts).
+
 To Permit the UDP port on each laptop's firewall
 
 not needed on linux
 
 sudo firewall-cmd --state
 sudo firewall-cmd --add-port=41004/udp
+
+
+
+Shade	RGB	Hex	Best TUI Use Case
+Base Color	80, 215, 95	#50D75F	Primary active text or highlights
+10% Darker	72, 194, 86	#48C256	Subtle hover or secondary emphasis
+15% Darker	68, 183, 81	#44B751	Standard body text (reduces eye strain on dark backgrounds)
+20% Darker	64, 172, 76	#40AC4C	Subheadings or unselected tabs
+25% Darker	60, 161, 71	#3CA147	Borders, dividers, or status indicators
+30% Darker	56, 150, 66	#389642	Muted or inactive text
+40% Darker	48, 129, 57	#308139	Disabled items or subtle background accents
+
 */
 
 #![forbid(unsafe_code)]
