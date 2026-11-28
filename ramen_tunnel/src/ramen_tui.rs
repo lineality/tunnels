@@ -1877,11 +1877,20 @@ pub fn run_ramen_tunnel_application() -> Result<(), RamenError> {
         Ok(sock) => sock,
         Err(_bind_err) => {
             if let Some(ref log_path) = error_log_path {
-                let _ = append_ramen_error_log_entry(
+                match append_ramen_error_log_entry(
                     log_path,
                     RamenError::SocketBindFailed,
                     "startup_udp_bind",
-                );
+                ) {
+                    Ok(()) => {}
+                    Err(_log_err) => {
+                        #[cfg(debug_assertions)]
+                        eprintln!(
+                            "RMN-{}: startup_udp_bind: failed to append error log",
+                            _log_err.ramen_error_code()
+                        );
+                    }
+                }
             }
             #[cfg(debug_assertions)]
             eprintln!(

@@ -10,10 +10,11 @@
 
 /*
 To Permit the UDP port on each laptop's firewall
-(for example, `sudo ufw allow 41001/udp` on `cat` and
-`sudo ufw allow 41004/udp` on `alice`) and launch both sides.
-Have both sides send a message within a few seconds of each
-other so both stateful IPv6 firewalls open the return path.
+
+not needed on linux
+
+sudo firewall-cmd --state
+sudo firewall-cmd --add-port=41004/udp
 */
 
 #![forbid(unsafe_code)]

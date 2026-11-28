@@ -274,7 +274,8 @@ pub enum RamenError {
     SessionPeerSlotNotFound = 202,
 
     TuiTerminalInitFailed = 300,
-    TuiTerminalRestoreFailed = 301,
+    #[allow(dead_code)]
+    TuiTerminalRestoreFailed = 301, // not constructed in production-release
     TuiRenderFrameFailed = 302,
     TuiEventPollFailed = 303,
     ThreadSpawnFailed = 304,
@@ -2195,10 +2196,7 @@ pub fn build_default_error_log_path() -> Result<RamenAbsolutePath, RamenError> {
     )
 }
 
-fn format_u64_decimal_no_heap<'a>(
-    value: u64,
-    digit_buffer: &'a mut [u8; 20],
-) -> Result<&'a str, RamenError> {
+fn format_u64_decimal_no_heap(value: u64, digit_buffer: &mut [u8; 20]) -> Result<&str, RamenError> {
     let mut remaining: u64 = value;
     let mut write_start: usize = 20;
     for _slot in 0..20 {
@@ -2616,59 +2614,59 @@ fn read_os_entropy_pad_line(
         .map_err(|_| RamenError::EntropySourceReadFailed)
 }
 
-/// Generates a bounded hierarchical 4-byte OTP padset where every `line_NNN`
-/// holds `128` bytes of `/dev/urandom` entropy.
-pub fn generate_ramen_otp_padset(
-    padset_root: &RamenAbsolutePath,
-    max_bounds: RamenPadLineIndex,
-) -> Result<u32, RamenError> {
-    let root_str = padset_root.read_absolute_path_str()?;
-    let [max_nest0, max_pad, max_page, max_line] = max_bounds.read_pad_index_bytes()?;
-
-    let mut entropy_file =
-        File::open(RAMEN_ENTROPY_SOURCE_PATH).map_err(|_| RamenError::EntropySourceOpenFailed)?;
-    if fs::create_dir_all(root_str).is_err() {
-        return Err(RamenError::PadDirectoryCreateFailed);
-    }
-
-    let mut line_path_buf = [0u8; RAMEN_LINE_FILE_PATH_MAX_BYTES];
-    let mut entropy_line = [0u8; RAMEN_PAD_LINE_SIZE];
-    let mut lines_created: u32 = 0;
-
-    for nest0 in 0..=max_nest0 {
-        for pad in 0..=max_pad {
-            for page in 0..=max_page {
-                let first_idx = RamenPadLineIndex::from_pad_index_bytes([nest0, pad, page, 0]);
-                let first_str =
-                    build_pad_line_file_path_in_buffer(padset_root, first_idx, &mut line_path_buf)?;
-                let page_dir = Path::new(first_str)
-                    .parent()
-                    .ok_or(RamenError::PadDirectoryCreateFailed)?;
-                if fs::create_dir_all(page_dir).is_err() {
-                    return Err(RamenError::PadDirectoryCreateFailed);
-                }
-
-                for line in 0..=max_line {
-                    let line_idx =
-                        RamenPadLineIndex::from_pad_index_bytes([nest0, pad, page, line]);
-                    let line_str = build_pad_line_file_path_in_buffer(
-                        padset_root,
-                        line_idx,
-                        &mut line_path_buf,
-                    )?;
-                    read_os_entropy_pad_line(&mut entropy_file, &mut entropy_line)?;
-                    let mut line_file =
-                        File::create(line_str).map_err(|_| RamenError::PadLineFileCreateFailed)?;
-                    if line_file.write_all(&entropy_line).is_err() {
-                        return Err(RamenError::PadLineFileCreateFailed);
-                    }
-                    lines_created = lines_created.saturating_add(1);
-                }
-            }
-        }
-    }
-    Ok(lines_created)
-}
+// /// Generates a bounded hierarchical 4-byte OTP padset where every `line_NNN`
+// /// holds `128` bytes of `/dev/urandom` entropy.
+// pub fn generate_ramen_otp_padset(
+//     padset_root: &RamenAbsolutePath,
+//     max_bounds: RamenPadLineIndex,
+// ) -> Result<u32, RamenError> {
+//     let root_str = padset_root.read_absolute_path_str()?;
+//     let [max_nest0, max_pad, max_page, max_line] = max_bounds.read_pad_index_bytes()?;
+//
+//     let mut entropy_file =
+//         File::open(RAMEN_ENTROPY_SOURCE_PATH).map_err(|_| RamenError::EntropySourceOpenFailed)?;
+//     if fs::create_dir_all(root_str).is_err() {
+//         return Err(RamenError::PadDirectoryCreateFailed);
+//     }
+//
+//     let mut line_path_buf = [0u8; RAMEN_LINE_FILE_PATH_MAX_BYTES];
+//     let mut entropy_line = [0u8; RAMEN_PAD_LINE_SIZE];
+//     let mut lines_created: u32 = 0;
+//
+//     for nest0 in 0..=max_nest0 {
+//         for pad in 0..=max_pad {
+//             for page in 0..=max_page {
+//                 let first_idx = RamenPadLineIndex::from_pad_index_bytes([nest0, pad, page, 0]);
+//                 let first_str =
+//                     build_pad_line_file_path_in_buffer(padset_root, first_idx, &mut line_path_buf)?;
+//                 let page_dir = Path::new(first_str)
+//                     .parent()
+//                     .ok_or(RamenError::PadDirectoryCreateFailed)?;
+//                 if fs::create_dir_all(page_dir).is_err() {
+//                     return Err(RamenError::PadDirectoryCreateFailed);
+//                 }
+//
+//                 for line in 0..=max_line {
+//                     let line_idx =
+//                         RamenPadLineIndex::from_pad_index_bytes([nest0, pad, page, line]);
+//                     let line_str = build_pad_line_file_path_in_buffer(
+//                         padset_root,
+//                         line_idx,
+//                         &mut line_path_buf,
+//                     )?;
+//                     read_os_entropy_pad_line(&mut entropy_file, &mut entropy_line)?;
+//                     let mut line_file =
+//                         File::create(line_str).map_err(|_| RamenError::PadLineFileCreateFailed)?;
+//                     if line_file.write_all(&entropy_line).is_err() {
+//                         return Err(RamenError::PadLineFileCreateFailed);
+//                     }
+//                     lines_created = lines_created.saturating_add(1);
+//                 }
+//             }
+//         }
+//     }
+//     Ok(lines_created)
+// }
 
 /// Generates a 4-byte OTP send padset and writes the byte-identical share copy
 /// into `share_pad_root` in one bounded, zero-heap pass.
@@ -2758,51 +2756,51 @@ pub fn generate_ramen_otp_padset_with_share_copy(
     Ok(lines_created)
 }
 
-/// Copies a 4-byte padset directory tree iteratively (test-mode helper only; uses heap).
-#[cfg(test)]
-pub fn copy_ramen_otp_padset_directory(
-    source_root: &RamenAbsolutePath,
-    dest_root: &RamenAbsolutePath,
-) -> Result<u32, RamenError> {
-    let src_str = source_root.read_absolute_path_str()?;
-    let dst_str = dest_root.read_absolute_path_str()?;
-    if src_str == dst_str {
-        return Err(RamenError::ConfigTxAndRxPadPathsIdentical);
-    }
-
-    let mut stack = vec![(
-        std::path::PathBuf::from(src_str),
-        std::path::PathBuf::from(dst_str),
-    )];
-    let mut copied_files: u32 = 0;
-    const MAX_COPY_DIRS: usize = 100_000;
-    let mut dirs_visited: usize = 0;
-
-    while let Some((cur_src, cur_dst)) = stack.pop() {
-        dirs_visited = match dirs_visited.checked_add(1) {
-            Some(n) if n <= MAX_COPY_DIRS => n,
-            _ => return Err(RamenError::PadCopyFailed),
-        };
-        if fs::create_dir_all(&cur_dst).is_err() {
-            return Err(RamenError::PadCopyFailed);
-        }
-        let entries = fs::read_dir(&cur_src).map_err(|_| RamenError::PadCopyFailed)?;
-        for entry_res in entries {
-            let entry = entry_res.map_err(|_| RamenError::PadCopyFailed)?;
-            let file_type = entry.file_type().map_err(|_| RamenError::PadCopyFailed)?;
-            let target_path = cur_dst.join(entry.file_name());
-            if file_type.is_dir() {
-                stack.push((entry.path(), target_path));
-            } else if file_type.is_file() {
-                if fs::copy(entry.path(), target_path).is_err() {
-                    return Err(RamenError::PadCopyFailed);
-                }
-                copied_files = copied_files.saturating_add(1);
-            }
-        }
-    }
-    Ok(copied_files)
-}
+// /// Copies a 4-byte padset directory tree iteratively (test-mode helper only; uses heap).
+// #[cfg(test)]
+// pub fn copy_ramen_otp_padset_directory(
+//     source_root: &RamenAbsolutePath,
+//     dest_root: &RamenAbsolutePath,
+// ) -> Result<u32, RamenError> {
+//     let src_str = source_root.read_absolute_path_str()?;
+//     let dst_str = dest_root.read_absolute_path_str()?;
+//     if src_str == dst_str {
+//         return Err(RamenError::ConfigTxAndRxPadPathsIdentical);
+//     }
+//
+//     let mut stack = vec![(
+//         std::path::PathBuf::from(src_str),
+//         std::path::PathBuf::from(dst_str),
+//     )];
+//     let mut copied_files: u32 = 0;
+//     const MAX_COPY_DIRS: usize = 100_000;
+//     let mut dirs_visited: usize = 0;
+//
+//     while let Some((cur_src, cur_dst)) = stack.pop() {
+//         dirs_visited = match dirs_visited.checked_add(1) {
+//             Some(n) if n <= MAX_COPY_DIRS => n,
+//             _ => return Err(RamenError::PadCopyFailed),
+//         };
+//         if fs::create_dir_all(&cur_dst).is_err() {
+//             return Err(RamenError::PadCopyFailed);
+//         }
+//         let entries = fs::read_dir(&cur_src).map_err(|_| RamenError::PadCopyFailed)?;
+//         for entry_res in entries {
+//             let entry = entry_res.map_err(|_| RamenError::PadCopyFailed)?;
+//             let file_type = entry.file_type().map_err(|_| RamenError::PadCopyFailed)?;
+//             let target_path = cur_dst.join(entry.file_name());
+//             if file_type.is_dir() {
+//                 stack.push((entry.path(), target_path));
+//             } else if file_type.is_file() {
+//                 if fs::copy(entry.path(), target_path).is_err() {
+//                     return Err(RamenError::PadCopyFailed);
+//                 }
+//                 copied_files = copied_files.saturating_add(1);
+//             }
+//         }
+//     }
+//     Ok(copied_files)
+// }
 
 fn find_lowest_numbered_entry_in_dir(
     dir_path: &Path,
@@ -4436,13 +4434,13 @@ mod ramen_otp_tests {
         )
         .unwrap();
 
-        let created = generate_ramen_otp_padset(
+        let created = generate_ramen_otp_padset_with_share_copy(
             &alice_send,
+            &bob_recv,
             RamenPadLineIndex::from_pad_index_bytes([0, 0, 0, 11]),
         )
         .unwrap();
         assert_eq!(created, 12);
-        copy_ramen_otp_padset_directory(&alice_send, &bob_recv).unwrap();
 
         let mut tx_pad_line = [0u8; RAMEN_PAD_LINE_SIZE];
         let used_idx = consume_next_tx_pad_line_destructive(&alice_send, &mut tx_pad_line).unwrap();
