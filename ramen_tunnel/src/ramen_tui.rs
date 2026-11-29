@@ -59,8 +59,12 @@ use ratatui::{
     widgets::{Block, Borders, Clear, Paragraph},
 };
 use std::collections::VecDeque;
+#[cfg(all(debug_assertions, unix, not(target_os = "macos")))]
+use std::fs::OpenOptions;
 use std::io::{self, Stdout, Write};
 use std::net::{SocketAddr, UdpSocket};
+#[cfg(all(debug_assertions, unix, not(target_os = "macos")))]
+use std::process::{Child, Command, Stdio};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -2854,6 +2858,109 @@ impl RamenTuiRuntime {
 }
 
 // =============================================================================
+// PART 7B: DEBUG-ONLY POSIX LOG VIEWER (`tail -f ramen_error.log`)
+// =============================================================================
+
+/// Ordered list of common Linux and BSD graphical terminal emulators and the
+/// exact argv prefix each uses to execute a command directly without a shell.
+#[cfg(all(debug_assertions, unix, not(target_os = "macos")))]
+const RAMEN_DEBUG_POSIX_TERMINAL_CANDIDATES: &[(&str, &[&str])] = &[
+    ("ptyxis", &["--"]),
+    ("kgx", &["--"]),
+    ("gnome-terminal", &["--"]),
+    ("konsole", &["-e"]),
+    ("xfce4-terminal", &["-x"]),
+    ("alacritty", &["-e"]),
+    ("kitty", &["--"]),
+    ("foot", &["--"]),
+    ("ghostty", &["-e"]),
+    ("x-terminal-emulator", &["-e"]),
+    ("xterm", &["-e"]),
+];
+
+/// Ensures the debug `ramen_error.log` file exists as a regular, non-symlink file
+/// before launching `tail -f`, without truncating existing log entries.
+#[cfg(all(debug_assertions, unix, not(target_os = "macos")))]
+fn ensure_debug_error_log_file_exists_non_symlink(
+    log_path: &RamenAbsolutePath,
+) -> Result<(), RamenError> {
+    let path_str: &str = log_path.read_absolute_path_str()?;
+    match std::fs::symlink_metadata(path_str) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                eprintln!(
+                    "RMN-{}: ensure_debug_error_log_file_exists_non_symlink rejected symlink or non-file",
+                    RamenError::ErrorLogWriteFailed.ramen_error_code()
+                );
+                return Err(RamenError::ErrorLogWriteFailed);
+            }
+            Ok(())
+        }
+        Err(io_err) if io_err.kind() == io::ErrorKind::NotFound => {
+            if let Err(_open_err) = OpenOptions::new().create(true).append(true).open(path_str) {
+                eprintln!(
+                    "RMN-{}: failed to create debug error log file: {:?}",
+                    RamenError::ErrorLogWriteFailed.ramen_error_code(),
+                    _open_err.kind()
+                );
+                return Err(RamenError::ErrorLogWriteFailed);
+            }
+            Ok(())
+        }
+        Err(_meta_err) => {
+            eprintln!(
+                "RMN-{}: failed to inspect debug error log metadata: {:?}",
+                RamenError::ErrorLogWriteFailed.ramen_error_code(),
+                _meta_err.kind()
+            );
+            Err(RamenError::ErrorLogWriteFailed)
+        }
+    }
+}
+
+/// Launches a separate POSIX graphical terminal window running
+/// `tail -f <ramen_error.log>` for live debug inspection.
+///
+/// ## Project Context
+/// Compiled only in debug builds on non-macOS POSIX systems. Silently returns
+/// `Ok(None)` when no graphical session (`WAYLAND_DISPLAY` or `DISPLAY`) or
+/// supported terminal emulator is present so headless and Secure Shell debug runs
+/// proceed normally. Standard input, output, and error of the spawned terminal
+/// are redirected to null so toolkit messages cannot corrupt Ramen's raw screen.
+#[cfg(all(debug_assertions, unix, not(target_os = "macos")))]
+fn spawn_debug_posix_error_log_viewer(
+    log_path: &RamenAbsolutePath,
+) -> Result<Option<Child>, RamenError> {
+    let has_graphical_session: bool = std::env::var_os("WAYLAND_DISPLAY")
+        .is_some_and(|val| !val.is_empty())
+        || std::env::var_os("DISPLAY").is_some_and(|val| !val.is_empty());
+    if !has_graphical_session {
+        return Ok(None);
+    }
+
+    ensure_debug_error_log_file_exists_non_symlink(log_path)?;
+    let log_path_str: &str = log_path.read_absolute_path_str()?;
+
+    for &(terminal_bin, exec_prefix) in RAMEN_DEBUG_POSIX_TERMINAL_CANDIDATES.iter() {
+        let mut command = Command::new(terminal_bin);
+        command
+            .args(exec_prefix)
+            .args(["tail", "-f", log_path_str])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+
+        match command.spawn() {
+            Ok(child) => return Ok(Some(child)),
+            Err(spawn_err) if spawn_err.kind() == io::ErrorKind::NotFound => continue,
+            Err(_spawn_err) => continue,
+        }
+    }
+
+    Ok(None)
+}
+
+// =============================================================================
 // PART 8: TOP-LEVEL ENTRY POINT CALLED BY `main.rs`
 // =============================================================================
 
@@ -3001,6 +3108,21 @@ pub fn run_ramen_tunnel_application() -> Result<(), RamenError> {
         mpsc::sync_channel::<RamenRxThreadEvent>(RAMEN_RX_CHANNEL_CAPACITY);
     let rx_thread_handle =
         spawn_ramen_udp_receive_thread(rx_socket, rx_sender, Arc::clone(&shutdown_flag))?;
+
+    #[cfg(all(debug_assertions, unix, not(target_os = "macos")))]
+    let debug_log_viewer_child: Option<Child> = match error_log_path.as_ref() {
+        Some(log_path) => match spawn_debug_posix_error_log_viewer(log_path) {
+            Ok(child_opt) => child_opt,
+            Err(_viewer_err) => {
+                eprintln!(
+                    "RMN-{}: debug POSIX log viewer skipped",
+                    _viewer_err.ramen_error_code()
+                );
+                None
+            }
+        },
+        None => None,
+    };
 
     let mut terminal_guard = RamenRawTerminalGuard::enter_raw_terminal_screen()?;
 
@@ -3179,6 +3301,12 @@ pub fn run_ramen_tunnel_application() -> Result<(), RamenError> {
     if rx_thread_handle.join().is_err() {
         #[cfg(debug_assertions)]
         eprintln!("RMN: RX thread join returned Err on shutdown");
+    }
+    #[cfg(all(debug_assertions, unix, not(target_os = "macos")))]
+    if let Some(mut viewer_child) = debug_log_viewer_child
+        && let Err(_wait_err) = viewer_child.try_wait()
+    {
+        eprintln!("RMN: debug log viewer try_wait failed: {}", _wait_err);
     }
     Ok(())
 }
@@ -3471,5 +3599,50 @@ mod ramen_tui_tests {
         let mut empty_lane = RamenVerticalLane::create_vertical_lane(String::from("bob"), Some(0));
         empty_lane.enqueue_message_text("\x1b\x07\n\u{009B}\u{202E}");
         assert!(empty_lane.reveal_queue.is_empty());
+    }
+
+    #[cfg(all(debug_assertions, unix, not(target_os = "macos")))]
+    #[test]
+    fn rmn_debug_posix_log_viewer_creates_regular_file_preserves_contents_and_rejects_symlink() {
+        assert!(!RAMEN_DEBUG_POSIX_TERMINAL_CANDIDATES.is_empty());
+        for &(bin_name, exec_prefix) in RAMEN_DEBUG_POSIX_TERMINAL_CANDIDATES.iter() {
+            assert!(!bin_name.is_empty());
+            assert!(!exec_prefix.is_empty());
+        }
+
+        let test_dir = std::env::temp_dir().join(format!(
+            "ramen_debug_log_viewer_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&test_dir);
+        std::fs::create_dir_all(&test_dir).unwrap();
+
+        let log_file = test_dir.join("ramen_error.log");
+        let log_abs =
+            RamenAbsolutePath::parse_absolute_path_text(log_file.to_str().unwrap()).unwrap();
+
+        // Missing file is created cleanly.
+        ensure_debug_error_log_file_exists_non_symlink(&log_abs).unwrap();
+        assert!(log_file.is_file());
+
+        // Existing contents are preserved without truncation.
+        std::fs::write(&log_file, b"existing_entry\n").unwrap();
+        ensure_debug_error_log_file_exists_non_symlink(&log_abs).unwrap();
+        assert_eq!(std::fs::read(&log_file).unwrap(), b"existing_entry\n");
+
+        // Symlink target is rejected with RMN-308 and left untouched.
+        let target_file = test_dir.join("protected_target.txt");
+        std::fs::write(&target_file, b"KEEP_SAFE").unwrap();
+        let symlink_log = test_dir.join("symlink_ramen_error.log");
+        std::os::unix::fs::symlink(&target_file, &symlink_log).unwrap();
+        let symlink_abs =
+            RamenAbsolutePath::parse_absolute_path_text(symlink_log.to_str().unwrap()).unwrap();
+
+        let err = ensure_debug_error_log_file_exists_non_symlink(&symlink_abs).unwrap_err();
+        assert_eq!(err, RamenError::ErrorLogWriteFailed);
+        assert_eq!(err.ramen_error_code(), 308);
+        assert_eq!(std::fs::read(&target_file).unwrap(), b"KEEP_SAFE");
+
+        let _ = std::fs::remove_dir_all(&test_dir);
     }
 }
