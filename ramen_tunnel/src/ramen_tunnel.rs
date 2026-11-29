@@ -2,6 +2,7 @@
 //!
 //! File: `src/ramen_tunnel.rs`
 //!
+//! (Regarding this module, not including the TUI module)
 //! Reusable, zero-dependency (Rust standard library only), `#![forbid(unsafe_code)]`
 //! core for the Ramen OTP-UDP text tunnel:
 //! - Part 1: Protocol constants & compile-time layout assertions.
@@ -15,6 +16,9 @@
 //! - Part 7: Per-peer session state machine (64-slot confirmation ring, 8-slot
 //!   delay escrow, traffic-light status, two-party reset handshake).
 //! - Part 8: Unit test suite (`cargo test`).
+//!
+//! Note: The TUI Front-End DOES use 3rd Party crates (currently)
+//! And raw-terminal requires 'unsafe' c or asm interaction in some way
 
 /*
 TODO:
@@ -28,7 +32,9 @@ TODO:
 4. Other menu features
 - ff/lines style help-menu
 
-5. Gradually reove 3rd party libraries where possible...
+5. Test more users on more devices
+
+6. Gradually reove 3rd party libraries where possible...
 (e.g. vanilla-rust raw-terminal exists)
 
 */
