@@ -16,6 +16,23 @@
 //!   delay escrow, traffic-light status, two-party reset handshake).
 //! - Part 8: Unit test suite (`cargo test`).
 
+/*
+TODO:
+
+1. Make sure packets are checked for sized thoroughly (and dropped if wrong)
+
+2. Look for a safe way to reduce disk use in pad structure... if posible
+
+3. Better (if less) use of info bar
+
+4. Other menu features
+- ff/lines style help-menu
+
+5. Gradually reove 3rd party libraries where possible...
+(e.g. vanilla-rust raw-terminal exists)
+
+*/
+
 use std::fs::{self, File, OpenOptions, ReadDir};
 use std::io::{ErrorKind, Read, Write};
 use std::net::SocketAddr;
