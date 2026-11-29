@@ -40,7 +40,7 @@ TODO:
 */
 
 use std::fs::{self, File, OpenOptions, ReadDir};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::net::SocketAddr;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -130,23 +130,32 @@ const RAMEN_SHARE_MAX_DIR_DEPTH: usize = 16;
 const RAMEN_SHARE_CLEANUP_MAX_OPERATIONS: usize = 100_000_000;
 const RAMEN_SHARE_MAX_FILE_BYTES: u64 = 16_777_216;
 
-/// Number of OTP pad lines in one page (`line_000`..=`line_255`).
+/// Number of 128-byte OTP lines packed into one `page_NNN` binary file (`0..=255`).
 pub const RAMEN_PAD_LINES_PER_PAGE: u64 = 256;
-/// Number of OTP pad lines in one full pad (`256` pages = `65,536` lines).
+/// Number of 128-byte OTP lines in one `page_NNN` binary file as `usize` for bounded loops.
+pub const RAMEN_PAD_LINES_PER_PAGE_USIZE: usize = 256;
+/// Exact byte size of a freshly generated full `page_NNN` binary file (`256 * 128 = 32,768 B = 32 KiB`).
+/// Aligns cleanly to 4 KiB (8 blocks), 8 KiB, 16 KiB, and 32 KiB filesystem block sizes.
+pub const RAMEN_PAD_PAGE_FILE_MAX_BYTES: u64 = 32_768;
+/// Number of 128-byte lines buffered per stack I/O chunk when generating or wiping a page file (`4 KiB`).
+const RAMEN_PAGE_IO_CHUNK_LINES: usize = 32;
+/// Byte size of one stack I/O chunk (`32 * 128 = 4,096 B`).
+const RAMEN_PAGE_IO_CHUNK_BYTES: usize = RAMEN_PAD_LINE_SIZE * RAMEN_PAGE_IO_CHUNK_LINES;
+/// Number of 4 KiB I/O chunks written to construct one full 32 KiB `page_NNN` file.
+const RAMEN_PAGE_IO_CHUNKS_PER_PAGE: usize = 8;
+/// Number of OTP pad lines in one full pad (`256` `page_NNN` files = `65,536` lines = `8 MiB`).
 pub const RAMEN_PAD_LINES_PER_PAD: u64 = 65_536;
-/// Number of OTP pad lines in one full `padnest_0` (`256` pads = `16,777,216` lines).
+/// Number of OTP pad lines in one full `padnest_0` (`256` pads = `16,777,216` lines = `2 GiB`).
 pub const RAMEN_PAD_LINES_PER_NEST0: u64 = 16_777_216;
 /// Maximum lines addressable by the 4-byte `[nest0, pad, page, line]` index (`256^4`).
 pub const RAMEN_PAD_MAX_TOTAL_LINES: u64 = 4_294_967_296;
-/// Typical filesystem block size (4 KiB) used to estimate actual on-disk block
-/// consumption for individual 128-byte pad line files.
+/// Typical filesystem block size (4 KiB) used to verify exact page-file block alignment.
 pub const RAMEN_PAD_TYPICAL_FS_BLOCK_BYTES: u64 = 4_096;
-/// Soft warning threshold in lines per peer (`1` full pad = `65,536` lines).
-/// Above this threshold, `--setup` warns about file count, disk blocks, and generation time.
+/// Soft warning threshold in lines per peer (`1` full pad = `256` page files = `65,536` lines).
+/// Above this threshold, `--setup` defaults confirmation to `"no"` and warns about disk/transfer size.
 pub const RAMEN_SETUP_WARN_THRESHOLD_LINES: u64 = RAMEN_PAD_LINES_PER_PAD;
 /// Practical upper bound in lines per peer for one `--setup` run (`16` full pads =
-/// `1,048,576` lines, or `2,097,152` files including the `share/` copy) to guard against
-/// accidental filesystem inode exhaustion.
+/// `4,096` page files = `1,048,576` lines = `128 MiB` per copy, or `256 MiB` while `share/` exists).
 pub const RAMEN_SETUP_MAX_LINES_PER_PEER: u64 = 1_048_576;
 
 pub const RAMEN_IDENTITY_NAME_MAX_BYTES: usize = 32;
@@ -218,6 +227,11 @@ const _: () = {
     assert!(RAMEN_TOML_MAX_LOOP_ITERATIONS == RAMEN_TOML_MAX_BYTES_SCANNED + 16);
     assert!(RAMEN_DISPLAY_NAME_MAX_BYTES >= RAMEN_IDENTITY_NAME_MAX_BYTES);
     assert!(RAMEN_PAD_LINES_PER_PAGE == 256);
+    assert!(RAMEN_PAD_LINES_PER_PAGE_USIZE == 256);
+    assert!(RAMEN_PAD_PAGE_FILE_MAX_BYTES == RAMEN_PAD_LINES_PER_PAGE * 128);
+    assert!(RAMEN_PAD_PAGE_FILE_MAX_BYTES.is_multiple_of(RAMEN_PAD_TYPICAL_FS_BLOCK_BYTES));
+    assert!(RAMEN_PAGE_IO_CHUNK_BYTES == 4_096);
+    assert!(RAMEN_PAGE_IO_CHUNK_BYTES * RAMEN_PAGE_IO_CHUNKS_PER_PAGE == 32_768);
     assert!(RAMEN_PAD_LINES_PER_PAD == RAMEN_PAD_LINES_PER_PAGE * 256);
     assert!(RAMEN_PAD_LINES_PER_NEST0 == RAMEN_PAD_LINES_PER_PAD * 256);
     assert!(RAMEN_PAD_MAX_TOTAL_LINES == RAMEN_PAD_LINES_PER_NEST0 * 256);
@@ -548,7 +562,7 @@ mod ramen_validated_types {
         RAMEN_DEFAULT_TUI_INFO_BG_RGB, RAMEN_DEFAULT_TUI_INFO_RGB, RAMEN_DEFAULT_TUI_INPUT_RGB,
         RAMEN_DEFAULT_TUI_TEXT_RGB, RAMEN_DISPLAY_NAME_MAX_BYTES, RAMEN_IDENTITY_NAME_MAX_BYTES,
         RAMEN_INDEX_LOW6_MASK, RAMEN_MAX_PEERS, RAMEN_PAD_LINE_SIZE, RAMEN_PAD_LINES_PER_NEST0,
-        RAMEN_PAD_LINES_PER_PAD, RAMEN_PAD_LINES_PER_PAGE, RAMEN_PAD_TYPICAL_FS_BLOCK_BYTES,
+        RAMEN_PAD_LINES_PER_PAD, RAMEN_PAD_LINES_PER_PAGE, RAMEN_PAD_PAGE_FILE_MAX_BYTES,
         RAMEN_SETUP_MAX_LINES_PER_PEER, RamenError,
     };
 
@@ -1319,17 +1333,17 @@ mod ramen_validated_types {
         }
     }
 
-    /// Complement-rechecked contiguous OTP padset size specification for `--setup`.
+    /// Complement-rechecked contiguous whole-page OTP padset size specification for `--setup`.
     ///
     /// ## Project Context
-    /// Ramen's receiver session state machine (`RamenPeerSessionState`) expects
-    /// strictly contiguous big-endian `u32` pad indices (`0..total_lines`). This
-    /// enforced custom type sums additive hierarchy inputs (`padnest_0`, `pads`,
-    /// `pages`, `lines`) into one validated contiguous line count within
-    /// `1..=RAMEN_SETUP_MAX_LINES_PER_PEER`, preventing index gaps (which would
-    /// cause false-positive red traffic lights) and accidental inode exhaustion.
-    /// Stored strictly as raw `u64` + bitwise complement so post-construction
-    /// memory corruption is caught on every read (`RMN-414`).
+    /// Under the Bottom's Up page-file protocol, each `page_NNN` binary file stores
+    /// 256 contiguous 128-byte OTP lines (`32 KiB`, matching 8 x 4 KiB disk blocks)
+    /// in reverse slot order (`slot = 255 - line`) so total file length serves as a
+    /// standardized proxy for remaining lines. Enforcing whole-page granularity
+    /// (`total_lines % 256 == 0`, within `256..=RAMEN_SETUP_MAX_LINES_PER_PEER`)
+    /// eliminates partial-page offset ambiguity and prevents accidental disk or
+    /// inode exhaustion. Stored strictly as raw `u64` + bitwise complement so
+    /// post-construction corruption is caught on every read (`RMN-414`).
     #[cfg_attr(any(test, debug_assertions), derive(Debug))]
     #[derive(Copy, Clone, PartialEq, Eq)]
     pub struct RamenPadSizeSpec {
@@ -1338,13 +1352,12 @@ mod ramen_validated_types {
     }
 
     impl RamenPadSizeSpec {
-        /// Sums additive hierarchy counts (`nest0`, `pads`, `pages`, `extra_lines`)
-        /// into a validated contiguous padset size (`1..=RAMEN_SETUP_MAX_LINES_PER_PEER`).
+        /// Sums additive whole-page hierarchy counts (`nest0`, `pads`, `pages`)
+        /// into a validated contiguous padset size (`256..=RAMEN_SETUP_MAX_LINES_PER_PEER`).
         pub fn assemble_pad_size_from_hierarchy_counts(
             nest0_count: u64,
             pad_count: u64,
             page_count: u64,
-            extra_line_count: u64,
         ) -> Result<RamenPadSizeSpec, RamenError> {
             let nest0_lines: u64 = match nest0_count.checked_mul(RAMEN_PAD_LINES_PER_NEST0) {
                 Some(v) => v,
@@ -1386,7 +1399,6 @@ mod ramen_validated_types {
             let total_lines_u64: u64 = match nest0_lines
                 .checked_add(pad_lines)
                 .and_then(|s| s.checked_add(page_lines))
-                .and_then(|s| s.checked_add(extra_line_count))
             {
                 Some(total) => total,
                 None => {
@@ -1426,8 +1438,12 @@ mod ramen_validated_types {
         }
 
         pub fn recheck_pad_size_spec_integrity(&self) -> Result<(), RamenError> {
+            let multiple_of_page: bool =
+                self.total_lines_u64.checked_rem(RAMEN_PAD_LINES_PER_PAGE) == Some(0);
             let intact: bool = (self.total_lines_u64 == !self.total_lines_u64_complement)
-                && (1..=RAMEN_SETUP_MAX_LINES_PER_PEER).contains(&self.total_lines_u64);
+                && multiple_of_page
+                && (RAMEN_PAD_LINES_PER_PAGE..=RAMEN_SETUP_MAX_LINES_PER_PEER)
+                    .contains(&self.total_lines_u64);
             #[cfg(all(debug_assertions, not(test)))]
             debug_assert!(
                 intact,
@@ -1446,8 +1462,16 @@ mod ramen_validated_types {
             Ok(self.total_lines_u64)
         }
 
+        /// Returns the validated total number of 32 KiB `page_NNN` files for one copy.
+        pub fn read_pad_size_total_pages(&self) -> Result<u64, RamenError> {
+            self.recheck_pad_size_spec_integrity()?;
+            self.total_lines_u64
+                .checked_div(RAMEN_PAD_LINES_PER_PAGE)
+                .ok_or(RamenError::InternalPadSizeSpecIntegrityFailed)
+        }
+
         /// Returns the inclusive final `RamenPadLineIndex` (`total_lines - 1`) for
-        /// contiguous generation from `0..=last_index`.
+        /// contiguous generation from `0..=last_index`. Its `line` byte is always `255`.
         pub fn read_pad_size_last_inclusive_index(&self) -> Result<RamenPadLineIndex, RamenError> {
             self.recheck_pad_size_spec_integrity()?;
             let last_u64: u64 = self
@@ -1459,10 +1483,9 @@ mod ramen_validated_types {
             Ok(RamenPadLineIndex::from_pad_index_u32(last_u32))
         }
 
-        /// Returns total files written during `--setup` (local send pad + `share/` copy).
+        /// Returns total `page_NNN` files written during `--setup` (local send pad + `share/` copy).
         pub fn read_pad_size_total_files_with_share_copy(&self) -> Result<u64, RamenError> {
-            self.recheck_pad_size_spec_integrity()?;
-            self.total_lines_u64
+            self.read_pad_size_total_pages()?
                 .checked_mul(2)
                 .ok_or(RamenError::InternalPadSizeSpecIntegrityFailed)
         }
@@ -1484,16 +1507,16 @@ mod ramen_validated_types {
                 .ok_or(RamenError::InternalPadSizeSpecIntegrityFailed)
         }
 
-        /// Returns estimated on-disk block usage in bytes for one copy assuming typical
-        /// 4 KiB filesystem allocation blocks (`lines * 4,096 B`).
+        /// Returns estimated on-disk data-block usage in bytes for one copy.
+        /// Because each 32 KiB `page_NNN` file aligns exactly to 4 KiB blocks (8 blocks/page),
+        /// on-disk data usage matches the raw key size (`pages * 32,768 B`).
         pub fn read_pad_size_typical_disk_bytes_single_copy(&self) -> Result<u64, RamenError> {
-            self.recheck_pad_size_spec_integrity()?;
-            self.total_lines_u64
-                .checked_mul(RAMEN_PAD_TYPICAL_FS_BLOCK_BYTES)
+            self.read_pad_size_total_pages()?
+                .checked_mul(RAMEN_PAD_PAGE_FILE_MAX_BYTES)
                 .ok_or(RamenError::InternalPadSizeSpecIntegrityFailed)
         }
 
-        /// Returns estimated on-disk block usage in bytes for both copies (local + `share/`)
+        /// Returns estimated on-disk data-block usage in bytes for both copies (local + `share/`)
         /// prior to first-boot `share/` cleanup.
         pub fn read_pad_size_typical_disk_bytes_with_share_copy(&self) -> Result<u64, RamenError> {
             self.read_pad_size_typical_disk_bytes_single_copy()?
@@ -2045,11 +2068,20 @@ mod ramen_validated_types {
         #[test]
         fn rmn_read_pad_size_spec_catches_corrupt_complement_with_code_414() {
             let mut corrupt =
-                RamenPadSizeSpec::assemble_pad_size_from_hierarchy_counts(0, 0, 1, 0).unwrap();
+                RamenPadSizeSpec::assemble_pad_size_from_hierarchy_counts(0, 0, 1).unwrap();
             corrupt.total_lines_u64 ^= 0x01;
             let err = corrupt.read_pad_size_total_lines().unwrap_err();
             assert_eq!(err, RamenError::InternalPadSizeSpecIntegrityFailed);
             assert_eq!(err.ramen_error_code(), 414);
+
+            // Also verify non-page-multiple corruption is rejected even if complement matches.
+            let non_multiple = RamenPadSizeSpec {
+                total_lines_u64: 100,
+                total_lines_u64_complement: !100u64,
+            };
+            let err_mult = non_multiple.read_pad_size_total_lines().unwrap_err();
+            assert_eq!(err_mult, RamenError::InternalPadSizeSpecIntegrityFailed);
+            assert_eq!(err_mult.ramen_error_code(), 414);
         }
     }
 }
@@ -3373,7 +3405,7 @@ pub fn write_ramen_app_config_to_toml(
 }
 
 // =============================================================================
-// PART 5: 128-BYTE HIERARCHICAL OTP PADSET MANAGER (ASYMMETRIC DESTRUCTION)
+// PART 5: BOTTOM'S UP PAGE-FILE OTP PADSET MANAGER (ASYMMETRIC DESTRUCTION)
 // =============================================================================
 
 fn format_u8_three_digits(value: u8) -> Result<[u8; 3], RamenError> {
@@ -3391,17 +3423,46 @@ fn format_u8_three_digits(value: u8) -> Result<[u8; 3], RamenError> {
     }
 }
 
-fn build_pad_line_file_path_in_buffer<'a>(
+/// Maps an ascending logical wire/session line index (`0..=255`) to its reverse
+/// byte offset inside a 32 KiB `page_NNN` binary file ("Bottom's Up" layout).
+///
+/// ## Project Context
+/// Wire headers (`[nest0, pad, page, line]`) and `RamenPeerSessionState` remain
+/// strictly ascending (`0, 1, 2, ...`). Storing logical `line = 0` at the tail
+/// slot (`255 * 128 = 32,640`) and `line = 255` at the head slot (`0`) allows
+/// sequential sending to zero-overwrite and truncate strictly from the end of
+/// `page_NNN` (`32,768 -> 32,640 -> ... -> 0 -> remove_file`), eliminating 32x
+/// per-line filesystem block overhead while preserving O(1) tail discovery.
+fn map_logical_line_to_reverse_byte_offset(line_index: u8) -> Result<u64, RamenError> {
+    let slot_from_head: u8 = u8::MAX
+        .checked_sub(line_index)
+        .ok_or(RamenError::InternalPadIndexIntegrityFailed)?;
+    let line_size_u64: u64 = u64::try_from(RAMEN_PAD_LINE_SIZE)
+        .map_err(|_| RamenError::InternalPadIndexIntegrityFailed)?;
+    u64::from(slot_from_head)
+        .checked_mul(line_size_u64)
+        .ok_or(RamenError::InternalPadIndexIntegrityFailed)
+}
+
+/// Returns `true` if all 128 bytes of a pad slot are zero, identifying a burned
+/// slot (either awaiting tail-trim during out-of-order RX or left behind by a
+/// power failure between zero-overwrite and truncation).
+fn is_pad_line_all_zeros(pad_line: &[u8; RAMEN_PAD_LINE_SIZE]) -> bool {
+    pad_line.iter().all(|&b| b == 0)
+}
+
+/// Builds the absolute path `<padset_root>/padnest_0_NNN/pad_NNN/page_NNN` in
+/// a caller-supplied stack buffer without heap allocation.
+fn build_pad_page_file_path_in_buffer<'a>(
     padset_root: &RamenAbsolutePath,
     pad_index: RamenPadLineIndex,
     path_buffer: &'a mut [u8; RAMEN_LINE_FILE_PATH_MAX_BYTES],
 ) -> Result<&'a str, RamenError> {
     let root_bytes = padset_root.read_absolute_path_str()?.as_bytes();
-    let [nest0, pad, page, line] = pad_index.read_pad_index_bytes()?;
+    let [nest0, pad, page, _line] = pad_index.read_pad_index_bytes()?;
     let d_nest0 = format_u8_three_digits(nest0)?;
     let d_pad = format_u8_three_digits(pad)?;
     let d_page = format_u8_three_digits(page)?;
-    let d_line = format_u8_three_digits(line)?;
 
     let mut c = append_stack_bytes_checked(
         path_buffer,
@@ -3428,13 +3489,6 @@ fn build_pad_line_file_path_in_buffer<'a>(
         RamenError::PadLinePathBuildFailed,
     )?;
     c = append_stack_bytes_checked(path_buffer, c, &d_page, RamenError::PadLinePathBuildFailed)?;
-    c = append_stack_bytes_checked(
-        path_buffer,
-        c,
-        b"/line_",
-        RamenError::PadLinePathBuildFailed,
-    )?;
-    c = append_stack_bytes_checked(path_buffer, c, &d_line, RamenError::PadLinePathBuildFailed)?;
 
     path_buffer
         .get(..c)
@@ -3442,24 +3496,92 @@ fn build_pad_line_file_path_in_buffer<'a>(
         .ok_or(RamenError::PadLinePathBuildFailed)
 }
 
+/// Validates via `symlink_metadata` that `page_path` is a regular, non-symlink
+/// binary page file whose length is an exact multiple of 128 bytes and `<= 32,768 B`.
+fn validate_page_file_metadata_non_symlink(page_path: &str) -> Result<u64, RamenError> {
+    let meta = match fs::symlink_metadata(page_path) {
+        Ok(m) => m,
+        Err(io_err) if io_err.kind() == ErrorKind::NotFound => {
+            return Err(RamenError::PadLineNotFound);
+        }
+        Err(_io_err) => {
+            #[cfg(debug_assertions)]
+            eprintln!(
+                "RMN-{}: validate_page_file_metadata_non_symlink: metadata failed: {:?}",
+                RamenError::PadLineReadFailed.ramen_error_code(),
+                _io_err.kind()
+            );
+            return Err(RamenError::PadLineReadFailed);
+        }
+    };
+    if meta.file_type().is_symlink() {
+        #[cfg(debug_assertions)]
+        eprintln!(
+            "RMN-{}: validate_page_file_metadata_non_symlink rejected symlink",
+            RamenError::PadLineSymlinkRejected.ramen_error_code()
+        );
+        return Err(RamenError::PadLineSymlinkRejected);
+    }
+    if !meta.file_type().is_file() {
+        #[cfg(debug_assertions)]
+        eprintln!(
+            "RMN-{}: validate_page_file_metadata_non_symlink: not a regular file",
+            RamenError::PadLineReadFailed.ramen_error_code()
+        );
+        return Err(RamenError::PadLineReadFailed);
+    }
+    let file_len: u64 = meta.len();
+    let line_size_u64: u64 =
+        u64::try_from(RAMEN_PAD_LINE_SIZE).map_err(|_| RamenError::PadLineWrongByteLength)?;
+    if file_len.checked_rem(line_size_u64) != Some(0) || file_len > RAMEN_PAD_PAGE_FILE_MAX_BYTES {
+        #[cfg(debug_assertions)]
+        eprintln!(
+            "RMN-{}: validate_page_file_metadata_non_symlink: invalid page file length {}",
+            RamenError::PadLineWrongByteLength.ramen_error_code(),
+            file_len
+        );
+        return Err(RamenError::PadLineWrongByteLength);
+    }
+    Ok(file_len)
+}
+
+/// Reads one 128-byte OTP line from the OS entropy source and rejects an all-zero
+/// block so that all-zero slots unambiguously denote burned lines.
 fn read_os_entropy_pad_line(
     entropy_file: &mut File,
     out_line: &mut [u8; RAMEN_PAD_LINE_SIZE],
 ) -> Result<(), RamenError> {
-    entropy_file
-        .read_exact(out_line)
-        .map_err(|_| RamenError::EntropySourceReadFailed)
+    if let Err(_read_err) = entropy_file.read_exact(out_line) {
+        #[cfg(debug_assertions)]
+        eprintln!(
+            "RMN-{}: read_os_entropy_pad_line: read_exact failed: {:?}",
+            RamenError::EntropySourceReadFailed.ramen_error_code(),
+            _read_err.kind()
+        );
+        return Err(RamenError::EntropySourceReadFailed);
+    }
+    if is_pad_line_all_zeros(out_line) {
+        #[cfg(debug_assertions)]
+        eprintln!(
+            "RMN-{}: read_os_entropy_pad_line: rejected all-zero entropy block",
+            RamenError::EntropySourceReadFailed.ramen_error_code()
+        );
+        return Err(RamenError::EntropySourceReadFailed);
+    }
+    Ok(())
 }
 
-/// Generates a strictly contiguous 4-byte OTP send padset from index `0` through
-/// `last_inclusive_index` (inclusive) and writes a byte-identical handoff copy
-/// into `share_pad_root` in one bounded, zero-heap pass.
+/// Generates a strictly contiguous whole-page OTP send padset from index `0`
+/// through `last_inclusive_index` (inclusive, whose `line` byte must be `255`)
+/// and writes a byte-identical handoff copy into `share_pad_root` in one
+/// bounded, zero-heap pass.
 ///
 /// ## Project Context
-/// Every preceding page (`0..=255` lines), preceding pad (`0..=255` pages), and
-/// preceding `padnest_0` (`0..=255` pads) is filled completely before advancing
-/// to the next container so `RamenPeerSessionState` never encounters index gaps
-/// that would falsely trigger a broken (red) traffic light.
+/// Each `page_NNN` file is written as exactly 32,768 bytes (`256` non-zero
+/// 128-byte random lines, 8 x 4 KiB stack chunks) inside `padnest_0_NNN/pad_NNN/`.
+/// Every preceding pad (`0..=255` pages) and `padnest_0` (`0..=255` pads) is
+/// filled completely before advancing so `RamenPeerSessionState` never encounters
+/// index gaps that would trigger a false-positive red traffic light.
 pub fn generate_ramen_otp_padset_with_share_copy(
     send_pad_root: &RamenAbsolutePath,
     share_pad_root: &RamenAbsolutePath,
@@ -3470,9 +3592,24 @@ pub fn generate_ramen_otp_padset_with_share_copy(
     if send_str == share_str {
         return Err(RamenError::ConfigTxAndRxPadPathsIdentical);
     }
+    let [_last_nest0, _last_pad, _last_page, last_line_byte] =
+        last_inclusive_index.read_pad_index_bytes()?;
+    if last_line_byte != u8::MAX {
+        #[cfg(debug_assertions)]
+        eprintln!(
+            "RMN-{}: generate_ramen_otp_padset_with_share_copy: partial page rejected (last line={})",
+            RamenError::PadSizeSpecInvalid.ramen_error_code(),
+            last_line_byte
+        );
+        return Err(RamenError::PadSizeSpecInvalid);
+    }
+
     let last_index_u32: u32 = last_inclusive_index.read_pad_index_u32()?;
     let total_lines_u64: u64 = u64::from(last_index_u32)
         .checked_add(1)
+        .ok_or(RamenError::SessionPadIndexOverflow)?;
+    let total_pages_u64: u64 = total_lines_u64
+        .checked_div(RAMEN_PAD_LINES_PER_PAGE)
         .ok_or(RamenError::SessionPadIndexOverflow)?;
 
     let mut entropy_file =
@@ -3483,52 +3620,60 @@ pub fn generate_ramen_otp_padset_with_share_copy(
 
     let mut send_path_buf = [0u8; RAMEN_LINE_FILE_PATH_MAX_BYTES];
     let mut share_path_buf = [0u8; RAMEN_LINE_FILE_PATH_MAX_BYTES];
-    let mut entropy_line = [0u8; RAMEN_PAD_LINE_SIZE];
+    let mut page_chunk_buf = [0u8; RAMEN_PAGE_IO_CHUNK_BYTES];
     let mut lines_created: u64 = 0;
 
-    for seq_u64 in 0..total_lines_u64 {
-        let seq_u32: u32 =
-            u32::try_from(seq_u64).map_err(|_| RamenError::SessionPadIndexOverflow)?;
-        let line_idx = RamenPadLineIndex::from_pad_index_u32(seq_u32);
-        let [_nest0, _pad, _page, line_byte] = line_idx.read_pad_index_bytes()?;
+    for page_seq_u64 in 0..total_pages_u64 {
+        let first_line_seq_u64: u64 = page_seq_u64
+            .checked_mul(RAMEN_PAD_LINES_PER_PAGE)
+            .ok_or(RamenError::SessionPadIndexOverflow)?;
+        let first_line_seq_u32: u32 =
+            u32::try_from(first_line_seq_u64).map_err(|_| RamenError::SessionPadIndexOverflow)?;
+        let page_base_idx = RamenPadLineIndex::from_pad_index_u32(first_line_seq_u32);
+        let [_nest0, _pad, page_byte, _line] = page_base_idx.read_pad_index_bytes()?;
 
-        let send_line_str =
-            build_pad_line_file_path_in_buffer(send_pad_root, line_idx, &mut send_path_buf)?;
-        let share_line_str =
-            build_pad_line_file_path_in_buffer(share_pad_root, line_idx, &mut share_path_buf)?;
+        let send_page_str =
+            build_pad_page_file_path_in_buffer(send_pad_root, page_base_idx, &mut send_path_buf)?;
+        let share_page_str =
+            build_pad_page_file_path_in_buffer(share_pad_root, page_base_idx, &mut share_path_buf)?;
 
-        if line_byte == 0 {
-            let send_page_dir = Path::new(send_line_str)
+        if page_byte == 0 {
+            let send_pad_dir = Path::new(send_page_str)
                 .parent()
                 .ok_or(RamenError::PadDirectoryCreateFailed)?;
-            if fs::create_dir_all(send_page_dir).is_err() {
+            if fs::create_dir_all(send_pad_dir).is_err() {
                 return Err(RamenError::PadDirectoryCreateFailed);
             }
-
-            let share_page_dir = Path::new(share_line_str)
+            let share_pad_dir = Path::new(share_page_str)
                 .parent()
                 .ok_or(RamenError::PadDirectoryCreateFailed)?;
-            if fs::create_dir_all(share_page_dir).is_err() {
+            if fs::create_dir_all(share_pad_dir).is_err() {
                 return Err(RamenError::PadDirectoryCreateFailed);
             }
         }
-
-        read_os_entropy_pad_line(&mut entropy_file, &mut entropy_line)?;
 
         let mut send_file =
-            File::create(send_line_str).map_err(|_| RamenError::PadLineFileCreateFailed)?;
-        if send_file.write_all(&entropy_line).is_err() {
-            return Err(RamenError::PadLineFileCreateFailed);
+            File::create(send_page_str).map_err(|_| RamenError::PadLineFileCreateFailed)?;
+        let mut share_file =
+            File::create(share_page_str).map_err(|_| RamenError::PadLineFileCreateFailed)?;
+
+        for _chunk_idx in 0..RAMEN_PAGE_IO_CHUNKS_PER_PAGE {
+            for line_slot in page_chunk_buf.as_chunks_mut::<RAMEN_PAD_LINE_SIZE>().0 {
+                read_os_entropy_pad_line(&mut entropy_file, line_slot)?;
+            }
+            if send_file.write_all(&page_chunk_buf).is_err()
+                || share_file.write_all(&page_chunk_buf).is_err()
+            {
+                return Err(RamenError::PadLineFileCreateFailed);
+            }
         }
 
-        let mut share_file =
-            File::create(share_line_str).map_err(|_| RamenError::PadLineFileCreateFailed)?;
-        if share_file.write_all(&entropy_line).is_err() {
+        if send_file.sync_all().is_err() || share_file.sync_all().is_err() {
             return Err(RamenError::PadLineFileCreateFailed);
         }
 
         lines_created = lines_created
-            .checked_add(1)
+            .checked_add(RAMEN_PAD_LINES_PER_PAGE)
             .ok_or(RamenError::SessionPadIndexOverflow)?;
     }
 
@@ -3563,12 +3708,73 @@ fn find_lowest_numbered_entry_in_dir(
     Ok(lowest)
 }
 
-/// Finds the lowest-numbered existing `line_NNN` in a 4-byte padset.
+/// Inspects a single `page_NNN` binary file from its tail in 128-byte steps and
+/// returns the lowest ascending logical line index (`0..=255`) backed by a live
+/// (non-zero) 128-byte slot.
+///
+/// In normal operation this completes in O(1) (one length check + one 128-byte
+/// tail read). If a prior crash left one or more zeroed trailing slots before
+/// truncation completed, those burned slots are skipped safely without reuse.
+fn find_first_available_line_in_page_file(page_path: &str) -> Result<Option<u8>, RamenError> {
+    let file_len: u64 = validate_page_file_metadata_non_symlink(page_path)?;
+    if file_len == 0 {
+        return Ok(None);
+    }
+
+    let line_size_u64: u64 =
+        u64::try_from(RAMEN_PAD_LINE_SIZE).map_err(|_| RamenError::PadLineWrongByteLength)?;
+    let slot_count_u64: u64 = file_len
+        .checked_div(line_size_u64)
+        .ok_or(RamenError::PadLineWrongByteLength)?;
+    if slot_count_u64 == 0 || slot_count_u64 > RAMEN_PAD_LINES_PER_PAGE {
+        return Err(RamenError::PadLineWrongByteLength);
+    }
+
+    let mut file = match File::open(page_path) {
+        Ok(f) => f,
+        Err(io_err) if io_err.kind() == ErrorKind::NotFound => {
+            return Err(RamenError::PadLineNotFound);
+        }
+        Err(_) => return Err(RamenError::PadLineReadFailed),
+    };
+
+    let mut current_slot_opt: Option<u64> = slot_count_u64.checked_sub(1);
+    let mut slot_buf = [0u8; RAMEN_PAD_LINE_SIZE];
+
+    for _step in 0..RAMEN_PAD_LINES_PER_PAGE_USIZE {
+        let Some(slot_idx_u64) = current_slot_opt else {
+            break;
+        };
+        let byte_offset: u64 = slot_idx_u64
+            .checked_mul(line_size_u64)
+            .ok_or(RamenError::PadLineReadFailed)?;
+        if file.seek(SeekFrom::Start(byte_offset)).is_err()
+            || file.read_exact(&mut slot_buf).is_err()
+        {
+            return Err(RamenError::PadLineReadFailed);
+        }
+        if !is_pad_line_all_zeros(&slot_buf) {
+            let slot_u8: u8 =
+                u8::try_from(slot_idx_u64).map_err(|_| RamenError::PadLineWrongByteLength)?;
+            let logical_line: u8 = u8::MAX
+                .checked_sub(slot_u8)
+                .ok_or(RamenError::PadLineWrongByteLength)?;
+            return Ok(Some(logical_line));
+        }
+        current_slot_opt = slot_idx_u64.checked_sub(1);
+    }
+
+    Ok(None)
+}
+
+/// Finds the lowest-numbered live logical line index (`[nest0, pad, page, line]`)
+/// across a Bottom's Up 4-byte page-file padset without modifying any files.
 pub fn find_first_available_ramen_pad_index(
     padset_root: &RamenAbsolutePath,
 ) -> Result<Option<RamenPadLineIndex>, RamenError> {
     let root_path = Path::new(padset_root.read_absolute_path_str()?);
     let mut name_buf = [0u8; 32];
+    let mut page_path_buf = [0u8; RAMEN_LINE_FILE_PATH_MAX_BYTES];
 
     for nest0 in 0u8..=255u8 {
         let d_nest0 = format_u8_three_digits(nest0)?;
@@ -3621,31 +3827,21 @@ pub fn find_first_available_ramen_pad_index(
                 continue;
             };
             for page in first_page..=255u8 {
-                let d_page = format_u8_three_digits(page)?;
-                let c = append_stack_bytes_checked(
-                    &mut name_buf,
-                    0,
-                    b"page_",
-                    RamenError::PadLinePathBuildFailed,
+                let candidate_page_idx =
+                    RamenPadLineIndex::from_pad_index_bytes([nest0, pad, page, 0]);
+                let page_path_str = build_pad_page_file_path_in_buffer(
+                    padset_root,
+                    candidate_page_idx,
+                    &mut page_path_buf,
                 )?;
-                let c = append_stack_bytes_checked(
-                    &mut name_buf,
-                    c,
-                    &d_page,
-                    RamenError::PadLinePathBuildFailed,
-                )?;
-                let page_name = name_buf
-                    .get(..c)
-                    .and_then(|s| std::str::from_utf8(s).ok())
-                    .ok_or(RamenError::PadLinePathBuildFailed)?;
-                let page_dir = pad_dir.join(page_name);
-                if !page_dir.is_dir() {
-                    continue;
-                }
-                if let Some(first_line) = find_lowest_numbered_entry_in_dir(&page_dir, "line_")? {
-                    return Ok(Some(RamenPadLineIndex::from_pad_index_bytes([
-                        nest0, pad, page, first_line,
-                    ])));
+                match find_first_available_line_in_page_file(page_path_str) {
+                    Ok(Some(first_line)) => {
+                        return Ok(Some(RamenPadLineIndex::from_pad_index_bytes([
+                            nest0, pad, page, first_line,
+                        ])));
+                    }
+                    Ok(None) | Err(RamenError::PadLineNotFound) => continue,
+                    Err(other_err) => return Err(other_err),
                 }
             }
         }
@@ -3653,46 +3849,95 @@ pub fn find_first_available_ramen_pad_index(
     Ok(None)
 }
 
-fn securely_delete_pad_line_file(line_path: &str) -> Result<(), RamenError> {
-    match fs::symlink_metadata(line_path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                #[cfg(debug_assertions)]
-                eprintln!(
-                    "RMN-{}: securely_delete_pad_line_file rejected symlink",
-                    RamenError::PadLineSymlinkRejected.ramen_error_code()
-                );
-                return Err(RamenError::PadLineSymlinkRejected);
-            }
-        }
-        Err(io_err) if io_err.kind() == ErrorKind::NotFound => {
-            return Err(RamenError::PadLineNotFound);
-        }
-        Err(_) => return Err(RamenError::PadLineSecureDeleteFailed),
+/// Zero-overwrites the 128-byte reverse-mapped slot for `line_byte` inside
+/// `page_path`, syncs to disk before any truncation, then trims all contiguous
+/// trailing all-zero 128-byte slots from the end of `page_path` (removing
+/// `page_path` when its length reaches `0`).
+///
+/// ## Project Context
+/// - On sequential TX sends (`line 0, 1, ..., 255`), every call zeroes the tail
+///   128 bytes and immediately truncates `page_NNN` by 128 bytes (`32,768 ->
+///   32,640 -> ... -> 0 -> remove_file`).
+/// - On out-of-order RX arrivals, burning an earlier-offset slot zeroes it in
+///   place without truncating past still-waiting higher-offset slots; once
+///   those trailing slots are burned or pruned, the tail-trim reclaims the
+///   entire contiguous zeroed suffix in one operation.
+fn securely_burn_slot_and_trim_page_file(page_path: &str, line_byte: u8) -> Result<(), RamenError> {
+    let file_len: u64 = validate_page_file_metadata_non_symlink(page_path)?;
+    let byte_offset: u64 = map_logical_line_to_reverse_byte_offset(line_byte)?;
+    let line_size_u64: u64 =
+        u64::try_from(RAMEN_PAD_LINE_SIZE).map_err(|_| RamenError::PadLineSecureDeleteFailed)?;
+    let byte_end: u64 = byte_offset
+        .checked_add(line_size_u64)
+        .ok_or(RamenError::PadLineSecureDeleteFailed)?;
+    if byte_end > file_len {
+        return Err(RamenError::PadLineNotFound);
     }
 
     let zero_block = [0u8; RAMEN_PAD_LINE_SIZE];
+    let mut should_remove_file: bool = false;
     {
-        let mut file = match OpenOptions::new().write(true).open(line_path) {
+        let mut file = match OpenOptions::new().read(true).write(true).open(page_path) {
             Ok(f) => f,
             Err(io_err) if io_err.kind() == ErrorKind::NotFound => {
                 return Err(RamenError::PadLineNotFound);
             }
             Err(_) => return Err(RamenError::PadLineSecureDeleteFailed),
         };
-        if file.write_all(&zero_block).is_err() || file.sync_all().is_err() {
+
+        // Step 1: Zero the 128-byte slot in place and sync before any truncation.
+        if file.seek(SeekFrom::Start(byte_offset)).is_err()
+            || file.write_all(&zero_block).is_err()
+            || file.sync_all().is_err()
+        {
             return Err(RamenError::PadLineSecureDeleteFailed);
         }
+
+        // Step 2: Walk backward from the current tail to trim all contiguous
+        // trailing all-zero 128-byte slots (preserves any live out-of-order slot).
+        let mut new_len: u64 = file_len;
+        let mut tail_buf = [0u8; RAMEN_PAD_LINE_SIZE];
+        for _step in 0..RAMEN_PAD_LINES_PER_PAGE_USIZE {
+            if new_len == 0 {
+                break;
+            }
+            let tail_offset: u64 = match new_len.checked_sub(line_size_u64) {
+                Some(off) => off,
+                None => return Err(RamenError::PadLineSecureDeleteFailed),
+            };
+            if file.seek(SeekFrom::Start(tail_offset)).is_err()
+                || file.read_exact(&mut tail_buf).is_err()
+            {
+                return Err(RamenError::PadLineSecureDeleteFailed);
+            }
+            if is_pad_line_all_zeros(&tail_buf) {
+                new_len = tail_offset;
+            } else {
+                break;
+            }
+        }
+
+        // Step 3: Truncate the file if any trailing zeroed slots were reclaimed.
+        if new_len < file_len && (file.set_len(new_len).is_err() || file.sync_all().is_err()) {
+            return Err(RamenError::PadLineSecureDeleteFailed);
+        }
+        if new_len == 0 {
+            should_remove_file = true;
+        }
     }
-    match fs::remove_file(line_path) {
-        Ok(()) => Ok(()),
-        Err(io_err) if io_err.kind() == ErrorKind::NotFound => Err(RamenError::PadLineNotFound),
-        Err(_) => Err(RamenError::PadLineSecureDeleteFailed),
+
+    if should_remove_file {
+        match fs::remove_file(page_path) {
+            Ok(()) => {}
+            Err(io_err) if io_err.kind() == ErrorKind::NotFound => {}
+            Err(_) => return Err(RamenError::PadLineSecureDeleteFailed),
+        }
     }
+    Ok(())
 }
 
 /// Zero-overwrites a non-symlink regular file of any bounded byte length in
-/// 128-byte stack chunks, syncs, and removes it.
+/// 4 KiB stack chunks, syncs, and removes it.
 fn securely_delete_regular_file_any_size(file_path: &str, file_len: u64) -> Result<(), RamenError> {
     let meta = fs::symlink_metadata(file_path).map_err(|_| RamenError::PadShareCleanupFailed)?;
     if meta.file_type().is_symlink() {
@@ -3702,9 +3947,9 @@ fn securely_delete_regular_file_any_size(file_path: &str, file_len: u64) -> Resu
         return Err(RamenError::PadShareCleanupFailed);
     }
 
-    let zero_chunk = [0u8; RAMEN_PAD_LINE_SIZE];
+    let zero_chunk = [0u8; RAMEN_PAGE_IO_CHUNK_BYTES];
     let chunk_u64 =
-        u64::try_from(RAMEN_PAD_LINE_SIZE).map_err(|_| RamenError::PadShareCleanupFailed)?;
+        u64::try_from(RAMEN_PAGE_IO_CHUNK_BYTES).map_err(|_| RamenError::PadShareCleanupFailed)?;
     {
         let mut file = OpenOptions::new()
             .write(true)
@@ -3796,8 +4041,6 @@ pub fn securely_wipe_and_remove_profile_share_directory(
         });
     }
     let mut stack_depth: usize = 1;
-    let pad_line_len_u64 =
-        u64::try_from(RAMEN_PAD_LINE_SIZE).map_err(|_| RamenError::PadShareCleanupFailed)?;
 
     for _op in 0..RAMEN_SHARE_CLEANUP_MAX_OPERATIONS {
         if stack_depth == 0 {
@@ -3898,11 +4141,7 @@ pub fn securely_wipe_and_remove_profile_share_directory(
                 .checked_add(1)
                 .ok_or(RamenError::PadShareCleanupFailed)?;
         } else if child_meta.file_type().is_file() {
-            if child_meta.len() == pad_line_len_u64 {
-                securely_delete_pad_line_file(child_str)?;
-            } else {
-                securely_delete_regular_file_any_size(child_str, child_meta.len())?;
-            }
+            securely_delete_regular_file_any_size(child_str, child_meta.len())?;
         } else {
             return Err(RamenError::PadShareCleanupFailed);
         }
@@ -3911,33 +4150,50 @@ pub fn securely_wipe_and_remove_profile_share_directory(
     Err(RamenError::PadShareCleanupFailed)
 }
 
-/// Reads an exact 128-byte pad line non-destructively (receiver pre-auth).
+/// Reads an exact 128-byte pad line non-destructively from its reverse-mapped
+/// slot inside `page_NNN` (receiver pre-authentication read).
+///
+/// Rejects symlinks (`RMN-170`), corrupt page-file lengths (`RMN-166`),
+/// already-truncated slots (`RMN-164`), and all-zero already-burned slots (`RMN-164`).
 pub fn read_rx_pad_line_nondestructive(
     rx_pad_root: &RamenAbsolutePath,
     pad_index: RamenPadLineIndex,
     out_pad_line: &mut [u8; RAMEN_PAD_LINE_SIZE],
 ) -> Result<(), RamenError> {
     let mut path_buf = [0u8; RAMEN_LINE_FILE_PATH_MAX_BYTES];
-    let line_path_str = build_pad_line_file_path_in_buffer(rx_pad_root, pad_index, &mut path_buf)?;
-    let mut file = match File::open(line_path_str) {
+    let page_path_str = build_pad_page_file_path_in_buffer(rx_pad_root, pad_index, &mut path_buf)?;
+    let file_len: u64 = validate_page_file_metadata_non_symlink(page_path_str)?;
+
+    let [_nest0, _pad, _page, line_byte] = pad_index.read_pad_index_bytes()?;
+    let byte_offset: u64 = map_logical_line_to_reverse_byte_offset(line_byte)?;
+    let line_size_u64: u64 =
+        u64::try_from(RAMEN_PAD_LINE_SIZE).map_err(|_| RamenError::PadLineWrongByteLength)?;
+    let byte_end: u64 = byte_offset
+        .checked_add(line_size_u64)
+        .ok_or(RamenError::PadLineWrongByteLength)?;
+    if byte_end > file_len {
+        return Err(RamenError::PadLineNotFound);
+    }
+
+    let mut file = match File::open(page_path_str) {
         Ok(f) => f,
         Err(io_err) if io_err.kind() == ErrorKind::NotFound => {
             return Err(RamenError::PadLineNotFound);
         }
         Err(_) => return Err(RamenError::PadLineReadFailed),
     };
-    let metadata = file.metadata().map_err(|_| RamenError::PadLineReadFailed)?;
-    let expected_len =
-        u64::try_from(RAMEN_PAD_LINE_SIZE).map_err(|_| RamenError::PadLineWrongByteLength)?;
-    if metadata.len() != expected_len {
-        return Err(RamenError::PadLineWrongByteLength);
+    if file.seek(SeekFrom::Start(byte_offset)).is_err() || file.read_exact(out_pad_line).is_err() {
+        return Err(RamenError::PadLineReadFailed);
     }
-    file.read_exact(out_pad_line)
-        .map_err(|_| RamenError::PadLineReadFailed)
+    if is_pad_line_all_zeros(out_pad_line) {
+        return Err(RamenError::PadLineNotFound);
+    }
+    Ok(())
 }
 
-/// Sender asymmetric burn: reads next available 128-byte send pad line and
-/// immediately securely deletes it before returning.
+/// Sender asymmetric burn: finds the next available live 128-byte send pad line,
+/// reads it into `out_pad_line`, immediately zeroes and tail-truncates its slot
+/// in `page_NNN` (deleting `page_NNN` when empty), and returns its ascending index.
 pub fn consume_next_tx_pad_line_destructive(
     tx_pad_root: &RamenAbsolutePath,
     out_pad_line: &mut [u8; RAMEN_PAD_LINE_SIZE],
@@ -3945,13 +4201,19 @@ pub fn consume_next_tx_pad_line_destructive(
     let next_index =
         find_first_available_ramen_pad_index(tx_pad_root)?.ok_or(RamenError::PadExhausted)?;
     read_rx_pad_line_nondestructive(tx_pad_root, next_index, out_pad_line)?;
+    let [_nest0, _pad, _page, line_byte] = next_index.read_pad_index_bytes()?;
     let mut path_buf = [0u8; RAMEN_LINE_FILE_PATH_MAX_BYTES];
-    let line_path_str = build_pad_line_file_path_in_buffer(tx_pad_root, next_index, &mut path_buf)?;
-    securely_delete_pad_line_file(line_path_str)?;
+    let page_path_str = build_pad_page_file_path_in_buffer(tx_pad_root, next_index, &mut path_buf)?;
+    securely_burn_slot_and_trim_page_file(page_path_str, line_byte)?;
     Ok(next_index)
 }
 
 /// Receiver post-authentication burn & bounded lookback pruner (`< highest - 8`).
+///
+/// Zeroes `authenticated_index` in place and trims any contiguous trailing zeroed
+/// slots from its `page_NNN` file, then advances `prune_cursor_u32` (up to
+/// `RAMEN_MAX_SYNCHRONOUS_PRUNE_STEPS`) to zero and tail-trim permanently missed
+/// packets that have fallen behind the out-of-order lookback window.
 pub fn burn_authenticated_rx_pad_line_and_prune(
     rx_pad_root: &RamenAbsolutePath,
     authenticated_index: RamenPadLineIndex,
@@ -3959,16 +4221,19 @@ pub fn burn_authenticated_rx_pad_line_and_prune(
     prune_cursor_u32: &mut u32,
 ) -> Result<(), RamenError> {
     let mut path_buf = [0u8; RAMEN_LINE_FILE_PATH_MAX_BYTES];
-    let auth_str =
-        build_pad_line_file_path_in_buffer(rx_pad_root, authenticated_index, &mut path_buf)?;
-    securely_delete_pad_line_file(auth_str)?;
+    let [_nest0, _pad, _page, auth_line_byte] = authenticated_index.read_pad_index_bytes()?;
+    let auth_page_str =
+        build_pad_page_file_path_in_buffer(rx_pad_root, authenticated_index, &mut path_buf)?;
+    securely_burn_slot_and_trim_page_file(auth_page_str, auth_line_byte)?;
 
     let prune_cutoff = highest_authenticated_u32.saturating_sub(RAMEN_MAX_OUT_OF_ORDER_LOOKBACK);
     let mut steps: u32 = 0;
     while *prune_cursor_u32 < prune_cutoff && steps < RAMEN_MAX_SYNCHRONOUS_PRUNE_STEPS {
         let stale_idx = RamenPadLineIndex::from_pad_index_u32(*prune_cursor_u32);
-        let stale_str = build_pad_line_file_path_in_buffer(rx_pad_root, stale_idx, &mut path_buf)?;
-        match securely_delete_pad_line_file(stale_str) {
+        let [_sn0, _spd, _spg, stale_line_byte] = stale_idx.read_pad_index_bytes()?;
+        let stale_page_str =
+            build_pad_page_file_path_in_buffer(rx_pad_root, stale_idx, &mut path_buf)?;
+        match securely_burn_slot_and_trim_page_file(stale_page_str, stale_line_byte) {
             Ok(()) | Err(RamenError::PadLineNotFound) => {}
             Err(_prune_err) => {
                 #[cfg(debug_assertions)]
@@ -5198,13 +5463,27 @@ mod ramen_otp_tests {
         let created = generate_ramen_otp_padset_with_share_copy(
             &alice_send,
             &bob_recv,
-            RamenPadLineIndex::from_pad_index_bytes([0, 0, 0, 11]),
+            RamenPadLineIndex::from_pad_index_bytes([0, 0, 0, 255]),
         )
         .unwrap();
-        assert_eq!(created, 12);
+        assert_eq!(created, 256);
+
+        let alice_page0 = tmp
+            .dir_path
+            .join("alice_to_bob_pad/padnest_0_000/pad_000/page_000");
+        let bob_page0 = tmp
+            .dir_path
+            .join("bob_copy_alice_to_bob_pad/padnest_0_000/pad_000/page_000");
+        assert_eq!(fs::metadata(&alice_page0).unwrap().len(), 32_768);
+        assert_eq!(fs::metadata(&bob_page0).unwrap().len(), 32_768);
 
         let mut tx_pad_line = [0u8; RAMEN_PAD_LINE_SIZE];
         let used_idx = consume_next_tx_pad_line_destructive(&alice_send, &mut tx_pad_line).unwrap();
+        assert_eq!(
+            used_idx,
+            RamenPadLineIndex::from_pad_index_bytes([0, 0, 0, 0])
+        );
+        assert_eq!(fs::metadata(&alice_page0).unwrap().len(), 32_640);
         assert_eq!(
             find_first_available_ramen_pad_index(&alice_send).unwrap(),
             Some(RamenPadLineIndex::from_pad_index_bytes([0, 0, 0, 1]))
@@ -5221,6 +5500,7 @@ mod ramen_otp_tests {
         let mut wire = [0u8; RAMEN_PACKET_SIZE];
         encode_ramen_otp_packet(&meta, "こんにちは", &tx_pad_line, &mut wire).unwrap();
 
+        // Forged packet fails Poly1305 and leaves Bob's receive page_000 untouched.
         let mut forged = wire;
         forged[30] ^= 0xFF;
         let mut rx_pad_line = [0u8; RAMEN_PAD_LINE_SIZE];
@@ -5230,6 +5510,7 @@ mod ramen_otp_tests {
             authenticate_and_decode_ramen_packet(&forged, hdr, &rx_pad_line).unwrap_err(),
             RamenError::PacketPoly1305AuthFailed
         );
+        assert_eq!(fs::metadata(&bob_page0).unwrap().len(), 32_768);
 
         let hdr_ok = parse_ramen_packet_header_fail_fast(&wire, 502).unwrap();
         let decoded = authenticate_and_decode_ramen_packet(&wire, hdr_ok, &rx_pad_line).unwrap();
@@ -5238,6 +5519,7 @@ mod ramen_otp_tests {
         let mut prune_cursor: u32 = 0;
         burn_authenticated_rx_pad_line_and_prune(&bob_recv, used_idx, 0, &mut prune_cursor)
             .unwrap();
+        assert_eq!(fs::metadata(&bob_page0).unwrap().len(), 32_640);
 
         let replay_err =
             read_rx_pad_line_nondestructive(&bob_recv, used_idx, &mut rx_pad_line).unwrap_err();
@@ -5597,10 +5879,10 @@ mod ramen_otp_tests {
         let created = generate_ramen_otp_padset_with_share_copy(
             &send_abs,
             &share_abs,
-            RamenPadLineIndex::from_pad_index_bytes([0, 0, 0, 3]),
+            RamenPadLineIndex::from_pad_index_bytes([0, 0, 0, 255]),
         )
         .unwrap();
-        assert_eq!(created, 4);
+        assert_eq!(created, 256);
 
         let mut send_line = [0u8; RAMEN_PAD_LINE_SIZE];
         let mut share_line = [0u8; RAMEN_PAD_LINE_SIZE];
@@ -6053,10 +6335,25 @@ mod ramen_otp_tests {
             163
         );
 
-        let page_dir = tmp.dir_path.join("padnest_0_000/pad_000/page_000");
-        fs::create_dir_all(&page_dir).unwrap();
-        let line0 = page_dir.join("line_000");
-        fs::write(&line0, b"too_short").unwrap();
+        let pad_dir = tmp.dir_path.join("padnest_0_000/pad_000");
+        fs::create_dir_all(&pad_dir).unwrap();
+        let page0 = pad_dir.join("page_000");
+
+        // Non-128-byte-multiple page file -> code 166.
+        fs::write(&page0, b"too_short").unwrap();
+        assert_eq!(
+            read_rx_pad_line_nondestructive(
+                &empty_root,
+                RamenPadLineIndex::from_pad_index_bytes([0, 0, 0, 0]),
+                &mut pad_buf,
+            )
+            .unwrap_err()
+            .ramen_error_code(),
+            166
+        );
+
+        // Oversized (> 32,768 bytes) page file -> code 166.
+        fs::write(&page0, vec![0x55u8; 32_768 + RAMEN_PAD_LINE_SIZE]).unwrap();
         assert_eq!(
             read_rx_pad_line_nondestructive(
                 &empty_root,
@@ -6070,17 +6367,17 @@ mod ramen_otp_tests {
 
         #[cfg(unix)]
         {
-            fs::remove_file(&line0).unwrap();
+            fs::remove_file(&page0).unwrap();
             let outside = tmp.dir_path.join("outside_pad_target");
-            fs::write(&outside, [0x42u8; RAMEN_PAD_LINE_SIZE]).unwrap();
-            std::os::unix::fs::symlink(&outside, &line0).unwrap();
+            fs::write(&outside, vec![0x42u8; 32_768]).unwrap();
+            std::os::unix::fs::symlink(&outside, &page0).unwrap();
             assert_eq!(
                 consume_next_tx_pad_line_destructive(&empty_root, &mut pad_buf)
                     .unwrap_err()
                     .ramen_error_code(),
                 170
             );
-            assert_eq!(fs::read(&outside).unwrap(), [0x42u8; RAMEN_PAD_LINE_SIZE]);
+            assert_eq!(fs::read(&outside).unwrap(), vec![0x42u8; 32_768]);
         }
     }
 
@@ -6129,53 +6426,55 @@ mod ramen_otp_tests {
 
     #[test]
     fn rmn_pad_size_spec_computes_contiguous_totals_and_rejects_zero_and_oversized() {
-        // 1 pad (65,536) + 10 pages (2,560) + 5 lines = 68,101 contiguous lines.
-        let spec = RamenPadSizeSpec::assemble_pad_size_from_hierarchy_counts(0, 1, 10, 5).unwrap();
-        assert_eq!(spec.read_pad_size_total_lines().unwrap(), 68_101);
+        // 1 pad (256 pages = 65,536 lines) + 10 pages (2,560 lines) = 266 pages = 68,096 lines.
+        let spec = RamenPadSizeSpec::assemble_pad_size_from_hierarchy_counts(0, 1, 10).unwrap();
+        assert_eq!(spec.read_pad_size_total_lines().unwrap(), 68_096);
+        assert_eq!(spec.read_pad_size_total_pages().unwrap(), 266);
         assert_eq!(
             spec.read_pad_size_last_inclusive_index()
                 .unwrap()
                 .read_pad_index_bytes()
                 .unwrap(),
-            [0, 1, 10, 4]
+            [0, 1, 9, 255]
         );
         assert_eq!(
             spec.read_pad_size_total_files_with_share_copy().unwrap(),
-            136_202
+            532
         );
         assert_eq!(
             spec.read_pad_size_logical_bytes_single_copy().unwrap(),
-            68_101 * 128
+            68_096 * 128
         );
         assert_eq!(
             spec.read_pad_size_logical_bytes_with_share_copy().unwrap(),
-            68_101 * 256
+            68_096 * 256
         );
+        // 32 KiB page files align exactly to 4 KiB blocks (no 32x per-line bloat).
         assert_eq!(
             spec.read_pad_size_typical_disk_bytes_single_copy().unwrap(),
-            68_101 * 4_096
+            266 * 32_768
         );
         assert_eq!(
             spec.read_pad_size_typical_disk_bytes_with_share_copy()
                 .unwrap(),
-            68_101 * 8_192
+            266 * 65_536
         );
 
-        // Zero total lines -> PadSizeSpecInvalid (173).
+        // Zero total pages -> PadSizeSpecInvalid (173).
         let zero_err =
-            RamenPadSizeSpec::assemble_pad_size_from_hierarchy_counts(0, 0, 0, 0).unwrap_err();
+            RamenPadSizeSpec::assemble_pad_size_from_hierarchy_counts(0, 0, 0).unwrap_err();
         assert_eq!(zero_err, RamenError::PadSizeSpecInvalid);
         assert_eq!(zero_err.ramen_error_code(), 173);
 
         // Exceeds setup ceiling (1 full padnest_0 = 16,777,216 lines) -> PadSizeExceedsSetupLimit (174).
         let huge_err =
-            RamenPadSizeSpec::assemble_pad_size_from_hierarchy_counts(1, 0, 0, 0).unwrap_err();
+            RamenPadSizeSpec::assemble_pad_size_from_hierarchy_counts(1, 0, 0).unwrap_err();
         assert_eq!(huge_err, RamenError::PadSizeExceedsSetupLimit);
         assert_eq!(huge_err.ramen_error_code(), 174);
 
         // Overflow on u64::MAX -> PadSizeExceedsSetupLimit (174).
-        let ovf_err = RamenPadSizeSpec::assemble_pad_size_from_hierarchy_counts(u64::MAX, 0, 0, 0)
-            .unwrap_err();
+        let ovf_err =
+            RamenPadSizeSpec::assemble_pad_size_from_hierarchy_counts(u64::MAX, 0, 0).unwrap_err();
         assert_eq!(ovf_err, RamenError::PadSizeExceedsSetupLimit);
         assert_eq!(ovf_err.ramen_error_code(), 174);
     }
@@ -6195,44 +6494,217 @@ mod ramen_otp_tests {
         )
         .unwrap();
 
-        // 1 full page (256 lines) + 4 lines on page_001 = 260 contiguous lines (0..=259).
-        let spec = RamenPadSizeSpec::assemble_pad_size_from_hierarchy_counts(0, 0, 1, 4).unwrap();
+        // Reject partial-page last index with PadSizeSpecInvalid (173).
+        let partial_err = generate_ramen_otp_padset_with_share_copy(
+            &send_abs,
+            &share_abs,
+            RamenPadLineIndex::from_pad_index_bytes([0, 0, 0, 10]),
+        )
+        .unwrap_err();
+        assert_eq!(partial_err, RamenError::PadSizeSpecInvalid);
+        assert_eq!(partial_err.ramen_error_code(), 173);
+
+        // 2 full pages = 512 contiguous lines (0..=511).
+        let spec = RamenPadSizeSpec::assemble_pad_size_from_hierarchy_counts(0, 0, 2).unwrap();
         let last_idx = spec.read_pad_size_last_inclusive_index().unwrap();
-        assert_eq!(last_idx.read_pad_index_bytes().unwrap(), [0, 0, 1, 3]);
+        assert_eq!(last_idx.read_pad_index_bytes().unwrap(), [0, 0, 1, 255]);
 
         let created =
             generate_ramen_otp_padset_with_share_copy(&send_abs, &share_abs, last_idx).unwrap();
-        assert_eq!(created, 260);
+        assert_eq!(created, 512);
 
-        // Last line of page_000 (255) and first/last lines of page_001 (0, 3) must exist.
         let mut line_buf = [0u8; RAMEN_PAD_LINE_SIZE];
-        read_rx_pad_line_nondestructive(
-            &send_abs,
-            RamenPadLineIndex::from_pad_index_bytes([0, 0, 0, 255]),
-            &mut line_buf,
-        )
-        .unwrap();
-        read_rx_pad_line_nondestructive(
-            &send_abs,
-            RamenPadLineIndex::from_pad_index_bytes([0, 0, 1, 0]),
-            &mut line_buf,
-        )
-        .unwrap();
-        read_rx_pad_line_nondestructive(
-            &send_abs,
-            RamenPadLineIndex::from_pad_index_bytes([0, 0, 1, 3]),
-            &mut line_buf,
-        )
-        .unwrap();
+        for bytes in [[0, 0, 0, 0], [0, 0, 0, 255], [0, 0, 1, 0], [0, 0, 1, 255]] {
+            read_rx_pad_line_nondestructive(
+                &send_abs,
+                RamenPadLineIndex::from_pad_index_bytes(bytes),
+                &mut line_buf,
+            )
+            .unwrap();
+        }
 
-        // Line [0, 0, 1, 4] must NOT exist (code 164).
+        // Page [0, 0, 2, 0] must NOT exist (code 164).
         let missing_err = read_rx_pad_line_nondestructive(
             &send_abs,
-            RamenPadLineIndex::from_pad_index_bytes([0, 0, 1, 4]),
+            RamenPadLineIndex::from_pad_index_bytes([0, 0, 2, 0]),
             &mut line_buf,
         )
         .unwrap_err();
         assert_eq!(missing_err, RamenError::PadLineNotFound);
         assert_eq!(missing_err.ramen_error_code(), 164);
+    }
+
+    #[test]
+    fn rmn_bottoms_up_tx_truncates_page_by_128_deletes_empty_and_rolls_to_page_001() {
+        let tmp = TempDirGuardForTests::create_temp_dir("bottoms_up_tx_rollover");
+        let send_abs = RamenAbsolutePath::parse_absolute_path_text(
+            tmp.dir_path.join("send_pad").to_str().unwrap(),
+        )
+        .unwrap();
+        let share_abs = RamenAbsolutePath::parse_absolute_path_text(
+            tmp.dir_path.join("share_pad").to_str().unwrap(),
+        )
+        .unwrap();
+
+        let created = generate_ramen_otp_padset_with_share_copy(
+            &send_abs,
+            &share_abs,
+            RamenPadLineIndex::from_pad_index_bytes([0, 0, 1, 255]),
+        )
+        .unwrap();
+        assert_eq!(created, 512);
+
+        let page0 = tmp.dir_path.join("send_pad/padnest_0_000/pad_000/page_000");
+        let page1 = tmp.dir_path.join("send_pad/padnest_0_000/pad_000/page_001");
+        let mut line_buf = [0u8; RAMEN_PAD_LINE_SIZE];
+
+        for expected_line in 0u8..=255u8 {
+            let used = consume_next_tx_pad_line_destructive(&send_abs, &mut line_buf).unwrap();
+            assert_eq!(
+                used.read_pad_index_bytes().unwrap(),
+                [0, 0, 0, expected_line]
+            );
+            assert!(!is_pad_line_all_zeros(&line_buf));
+
+            let remaining_slots = 255u64 - u64::from(expected_line);
+            if remaining_slots > 0 {
+                assert_eq!(fs::metadata(&page0).unwrap().len(), remaining_slots * 128);
+            } else {
+                assert!(!page0.exists());
+            }
+        }
+
+        // Next send smoothly rolls over to page_001 line 0.
+        let rolled = consume_next_tx_pad_line_destructive(&send_abs, &mut line_buf).unwrap();
+        assert_eq!(rolled.read_pad_index_bytes().unwrap(), [0, 0, 1, 0]);
+        assert_eq!(fs::metadata(&page1).unwrap().len(), 32_640);
+    }
+
+    #[test]
+    fn rmn_bottoms_up_rx_out_of_order_zeros_in_place_blocks_replay_and_tail_trims() {
+        let tmp = TempDirGuardForTests::create_temp_dir("bottoms_up_rx_ooo");
+        let send_abs = RamenAbsolutePath::parse_absolute_path_text(
+            tmp.dir_path.join("send_pad").to_str().unwrap(),
+        )
+        .unwrap();
+        let recv_abs = RamenAbsolutePath::parse_absolute_path_text(
+            tmp.dir_path.join("recv_pad").to_str().unwrap(),
+        )
+        .unwrap();
+
+        generate_ramen_otp_padset_with_share_copy(
+            &send_abs,
+            &recv_abs,
+            RamenPadLineIndex::from_pad_index_bytes([0, 0, 0, 255]),
+        )
+        .unwrap();
+
+        let page0 = tmp.dir_path.join("recv_pad/padnest_0_000/pad_000/page_000");
+        let mut prune_cursor: u32 = 0;
+        let mut buf = [0u8; RAMEN_PAD_LINE_SIZE];
+
+        // Out-of-order: line 2 arrives first -> zeroed in place, file stays 32,768 B.
+        let idx2 = RamenPadLineIndex::from_pad_index_bytes([0, 0, 0, 2]);
+        burn_authenticated_rx_pad_line_and_prune(&recv_abs, idx2, 2, &mut prune_cursor).unwrap();
+        assert_eq!(fs::metadata(&page0).unwrap().len(), 32_768);
+        assert_eq!(
+            read_rx_pad_line_nondestructive(&recv_abs, idx2, &mut buf)
+                .unwrap_err()
+                .ramen_error_code(),
+            164
+        );
+
+        // Line 1 arrives next -> zeroed in place, line 0 still intact at tail.
+        let idx1 = RamenPadLineIndex::from_pad_index_bytes([0, 0, 0, 1]);
+        burn_authenticated_rx_pad_line_and_prune(&recv_abs, idx1, 2, &mut prune_cursor).unwrap();
+        assert_eq!(fs::metadata(&page0).unwrap().len(), 32_768);
+        let idx0 = RamenPadLineIndex::from_pad_index_bytes([0, 0, 0, 0]);
+        read_rx_pad_line_nondestructive(&recv_abs, idx0, &mut buf).unwrap();
+
+        // Line 0 finally arrives -> tail-trim reclaims slots 0, 1, and 2 together (3 * 128 B).
+        burn_authenticated_rx_pad_line_and_prune(&recv_abs, idx0, 2, &mut prune_cursor).unwrap();
+        assert_eq!(fs::metadata(&page0).unwrap().len(), 32_768 - 3 * 128);
+    }
+
+    #[test]
+    fn rmn_bottoms_up_rx_lookback_pruner_reclaims_lost_packet_tail_slots() {
+        let tmp = TempDirGuardForTests::create_temp_dir("bottoms_up_rx_prune");
+        let send_abs = RamenAbsolutePath::parse_absolute_path_text(
+            tmp.dir_path.join("send_pad").to_str().unwrap(),
+        )
+        .unwrap();
+        let recv_abs = RamenAbsolutePath::parse_absolute_path_text(
+            tmp.dir_path.join("recv_pad").to_str().unwrap(),
+        )
+        .unwrap();
+
+        generate_ramen_otp_padset_with_share_copy(
+            &send_abs,
+            &recv_abs,
+            RamenPadLineIndex::from_pad_index_bytes([0, 0, 0, 255]),
+        )
+        .unwrap();
+
+        let page0 = tmp.dir_path.join("recv_pad/padnest_0_000/pad_000/page_000");
+        let mut prune_cursor: u32 = 0;
+
+        // Line 0 is permanently lost; lines 1..=8 arrive (still within 8-packet lookback).
+        for line_u8 in 1u8..=8u8 {
+            let idx = RamenPadLineIndex::from_pad_index_bytes([0, 0, 0, line_u8]);
+            burn_authenticated_rx_pad_line_and_prune(
+                &recv_abs,
+                idx,
+                u32::from(line_u8),
+                &mut prune_cursor,
+            )
+            .unwrap();
+        }
+        assert_eq!(fs::metadata(&page0).unwrap().len(), 32_768);
+
+        // Line 9 arrives -> lookback pruner burns stale line 0 and sweeps all 10 trailing slots.
+        let idx9 = RamenPadLineIndex::from_pad_index_bytes([0, 0, 0, 9]);
+        burn_authenticated_rx_pad_line_and_prune(&recv_abs, idx9, 9, &mut prune_cursor).unwrap();
+        assert_eq!(fs::metadata(&page0).unwrap().len(), 32_768 - 10 * 128);
+    }
+
+    #[test]
+    fn rmn_bottoms_up_crash_recovery_skips_trailing_zeroed_slot_without_reuse() {
+        let tmp = TempDirGuardForTests::create_temp_dir("bottoms_up_crash_rec");
+        let send_abs = RamenAbsolutePath::parse_absolute_path_text(
+            tmp.dir_path.join("send_pad").to_str().unwrap(),
+        )
+        .unwrap();
+        let share_abs = RamenAbsolutePath::parse_absolute_path_text(
+            tmp.dir_path.join("share_pad").to_str().unwrap(),
+        )
+        .unwrap();
+
+        generate_ramen_otp_padset_with_share_copy(
+            &send_abs,
+            &share_abs,
+            RamenPadLineIndex::from_pad_index_bytes([0, 0, 0, 255]),
+        )
+        .unwrap();
+
+        // Simulate crash right after zeroing line 0 (bytes 32,640..32,768) before set_len().
+        let page0 = tmp.dir_path.join("send_pad/padnest_0_000/pad_000/page_000");
+        {
+            let mut f = OpenOptions::new().write(true).open(&page0).unwrap();
+            f.seek(SeekFrom::Start(32_640)).unwrap();
+            f.write_all(&[0u8; RAMEN_PAD_LINE_SIZE]).unwrap();
+            f.sync_all().unwrap();
+        }
+
+        // Discovery must skip the burned tail slot and return line 1 (never reuse line 0).
+        assert_eq!(
+            find_first_available_ramen_pad_index(&send_abs).unwrap(),
+            Some(RamenPadLineIndex::from_pad_index_bytes([0, 0, 0, 1]))
+        );
+
+        let mut line_buf = [0u8; RAMEN_PAD_LINE_SIZE];
+        let consumed = consume_next_tx_pad_line_destructive(&send_abs, &mut line_buf).unwrap();
+        assert_eq!(consumed.read_pad_index_bytes().unwrap(), [0, 0, 0, 1]);
+        // Both line 0 (crashed tail) and line 1 are now trimmed.
+        assert_eq!(fs::metadata(&page0).unwrap().len(), 32_768 - 2 * 128);
     }
 }

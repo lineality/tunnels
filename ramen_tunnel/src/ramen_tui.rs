@@ -22,14 +22,14 @@ use crate::ramen_tunnel::{
     RAMEN_DEFAULT_TUI_INPUT_RGB, RAMEN_DEFAULT_TUI_TEXT_RGB, RAMEN_ERROR_CODE_MAX_DIGITS,
     RAMEN_LOCAL_USERS_DIR_NAME, RAMEN_MAX_PEERS, RAMEN_PACKET_SIZE, RAMEN_PAD_LINE_SIZE,
     RAMEN_PAD_LINES_PER_NEST0, RAMEN_PAD_LINES_PER_PAD, RAMEN_PAD_LINES_PER_PAGE,
-    RAMEN_PAD_TYPICAL_FS_BLOCK_BYTES, RAMEN_PAYLOAD_LEN, RAMEN_PROFILES_DIR_NAME,
-    RAMEN_REMOTE_COLLAB_DIR_NAME, RAMEN_SETUP_MAX_LINES_PER_PEER, RAMEN_SETUP_WARN_THRESHOLD_LINES,
-    RAMEN_SHARE_DIR_NAME, RAMEN_SOCKET_RECV_BUFFER_BYTES, RAMEN_SOCKET_SEND_BACKOFF_MILLIS,
-    RAMEN_SOCKET_SEND_MAX_ATTEMPTS, RamenAbsolutePath, RamenAppConfig, RamenCollaboratorId,
-    RamenDeliveryBatch, RamenDisplayName, RamenEndpoint, RamenError, RamenIdentityName,
-    RamenIpAddress, RamenIpProtocolFamily, RamenOutboundFrameMeta, RamenPadLineIndex,
-    RamenPadSizeSpec, RamenPeerConfigRecord, RamenPeerRoster, RamenPeerSessionState,
-    RamenProfileWalkAction, RamenResetAction, RamenResetControlDirective,
+    RAMEN_PAD_PAGE_FILE_MAX_BYTES, RAMEN_PAD_TYPICAL_FS_BLOCK_BYTES, RAMEN_PAYLOAD_LEN,
+    RAMEN_PROFILES_DIR_NAME, RAMEN_REMOTE_COLLAB_DIR_NAME, RAMEN_SETUP_MAX_LINES_PER_PEER,
+    RAMEN_SETUP_WARN_THRESHOLD_LINES, RAMEN_SHARE_DIR_NAME, RAMEN_SOCKET_RECV_BUFFER_BYTES,
+    RAMEN_SOCKET_SEND_BACKOFF_MILLIS, RAMEN_SOCKET_SEND_MAX_ATTEMPTS, RamenAbsolutePath,
+    RamenAppConfig, RamenCollaboratorId, RamenDeliveryBatch, RamenDisplayName, RamenEndpoint,
+    RamenError, RamenIdentityName, RamenIpAddress, RamenIpProtocolFamily, RamenOutboundFrameMeta,
+    RamenPadLineIndex, RamenPadSizeSpec, RamenPeerConfigRecord, RamenPeerRoster,
+    RamenPeerSessionState, RamenProfileWalkAction, RamenResetAction, RamenResetControlDirective,
     RamenSessionDeliveryEvent, RamenTrafficLightState, RamenTuiColorPalette, RamenUdpPort,
     append_ramen_error_log_entry, authenticate_and_decode_ramen_packet,
     build_canonical_receive_pad_path, build_canonical_send_pad_path,
@@ -594,24 +594,24 @@ fn parse_setup_u64_non_negative(raw_text: &str) -> Result<u64, RamenError> {
 }
 
 /// Guides the user through sizing one collaborator's outbound OTP padset during
-/// `--setup` using the additive 4-level hierarchy (`padnest_0`, `pads`, `pages`,
-/// `extra lines`), showing realistic one-year instant-messenger usage estimates,
-/// raw vs. filesystem disk-block costs, and a mandatory confirmation screen before
-/// any pad files are written.
+/// `--setup` using the additive whole-page hierarchy (`padnest_0`, `pads`, `pages`),
+/// showing realistic one-year instant-messenger usage estimates, exact 32 KiB
+/// page-file disk usage, and a mandatory confirmation screen before any pad files
+/// are written.
 ///
 /// ## Project Context
-/// Every OTP line is stored as its own 128-byte file (`line_NNN`) in a strictly
-/// contiguous big-endian sequence (`0..total_lines`), and `--setup` writes both
-/// the local send pad and a `share/` handoff copy. On typical 4 KiB-block
-/// filesystems, each 128-byte file consumes 4 KiB of disk space plus one inode.
-/// Confirming totals up front—and defaulting confirmation to `"no"` above
-/// `RAMEN_SETUP_WARN_THRESHOLD_LINES` (1 full pad)—prevents accidental
-/// multi-gigabyte or inode-exhausting pad generation while reminding the user
-/// that fresh padsets can always be generated and shared later.
+/// Under the Bottom's Up page-file protocol, each `page_NNN` binary file stores
+/// 256 contiguous 128-byte OTP lines (`32 KiB`, matching 8 x 4 KiB disk blocks)
+/// and shrinks from the tail as lines are burned. Whole-page granularity keeps
+/// file length an exact proxy for remaining lines while avoiding 32x per-line
+/// filesystem block overhead. Confirming totals up front—and defaulting
+/// confirmation to `"no"` above `RAMEN_SETUP_WARN_THRESHOLD_LINES` (1 full pad)—
+/// prevents accidental oversized pad generation.
 fn prompt_and_confirm_peer_pad_size_spec(
     out: &mut io::Stdout,
     peer_name_str: &str,
 ) -> Result<RamenPadSizeSpec, RamenError> {
+    let page_bytes_label = format_ramen_byte_size_estimate(RAMEN_PAD_PAGE_FILE_MAX_BYTES);
     let block_label = format_ramen_byte_size_estimate(RAMEN_PAD_TYPICAL_FS_BLOCK_BYTES);
 
     for _attempt in 0..RAMEN_SETUP_PAD_SIZE_MAX_ATTEMPTS {
@@ -621,23 +621,22 @@ fn prompt_and_confirm_peer_pad_size_spec(
             || writeln!(
                 out,
                 "=== Outbound One-Time Pad Size (messages you can send to {peer}) ===\n\
-                 Each UDP packet (up to 94 ASCII or 31 Japanese chars) burns 1 line file ({line_b} B).\
-                 Longer messages split across multiple lines. Every level below is ADDITIVE and\
-                 fills contiguously (256 lines/page, 256 pages/pad, 256 pads/padnest_0).\n\n\
+                 Each UDP packet (up to 94 ASCII or 31 Japanese chars) burns 1 line ({line_b} B) from\n\
+                 the tail of a {page_sz} page file (256 lines/page, 256 pages/pad, 256 pads/padnest_0). Every level below is ADDITIVE and fills contiguously in whole pages.\n\n\
                  ONE-YEAR INSTANT-MESSENGER GUIDE (outbound to {peer}; local+share/ = 2 copies):\n\
-                Page/Pad   Lines                               Memory Raw vs Disk Memory\n\
-                1  pg =     256 (quick test / short session)   64 KiB raw |  ~2 MiB disk\n\
-                32 pg =   8,192 (~22 packets/day for 1 year)   ~2 MiB raw | ~64 MiB disk\n\
-                64 pg =  16,384 (~45 packets/day; recommended) ~4 MiB raw | ~128 MiB disk\n\
-                128 pg=  32,768 (~90 packets/day for 1 year)   ~8 MiB raw | ~256 MiB disk\n\
-                1 Pad =  65,536 (~180 packets/day; heavy use) ~16 MiB raw | ~512 MiB disk\n\n\
+                 Pages/Pad Lines                              Files (2x) Disk (1x|2xshare)\n\
+                 1   pg =    256 (quick test / short session)     2   32.0 KiB | 64.0 KiB\n\
+                 32  pg =  8,192 (~22 packets/day for 1 year)    64   1.0 MiB |  2.0 MiB\n\
+                 64  pg = 16,384 (~45 packets/day; recommended) 128   2.0 MiB |  4.0 MiB\n\
+                 128 pg = 32,768 (~90 packets/day for 1 year)   256   4.0 MiB |  8.0 MiB\n\
+                 1 Pad  = 65,536 (~180 packets/day; heavy use)  512   8.0 MiB | 16.0 MiB\n\
                  NOTE ON DISK SIZE & SHARING:\n\
-                 - Each 128 B line is a file; on typical {block_sz}-block filesystems, disk usage\
-                   is ~32x larger than the raw key bytes, and setup writes 2 copies (local + share/).\n\
+                 - Each {page_sz} page_NNN file aligns exactly to {block_sz} disk blocks (~1x raw size), and setup writes 2 copies (local send pad + share/ handoff copy).\n\
                  - Do not oversize up front: a fresh padset can always be generated and shared later.\n\
                  - Press Enter on any prompt below to accept the recommended default.\n",
                 peer = peer_name_str,
                 line_b = RAMEN_PAD_LINE_SIZE,
+                page_sz = page_bytes_label,
                 block_sz = block_label,
             )
             .is_err()
@@ -650,27 +649,26 @@ fn prompt_and_confirm_peer_pad_size_spec(
             format_ramen_u64_with_commas(RAMEN_PAD_LINES_PER_NEST0)
         );
         let pad_prompt = format!(
-            "Full pads ({} lines = 256 full pages each)",
+            "Full pads ({} lines = 256 page files each)",
             format_ramen_u64_with_commas(RAMEN_PAD_LINES_PER_PAD)
         );
         let page_prompt = format!(
-            "How many full pages ({} lines each; 64 = ~1 yr moderate, 1 = quick test)",
-            format_ramen_u64_with_commas(RAMEN_PAD_LINES_PER_PAGE)
+            "How many full pages ({} lines = {} each; 64 = ~1 yr moderate, 1 = quick test)",
+            format_ramen_u64_with_commas(RAMEN_PAD_LINES_PER_PAGE),
+            page_bytes_label
         );
 
         let nest0_str = prompt_setup_line(&nest0_prompt, "0")?;
         let pad_str = prompt_setup_line(&pad_prompt, "0")?;
         let page_str = prompt_setup_line(&page_prompt, "64")?;
-        let line_str = prompt_setup_line("Additional single lines (1 line each)", "0")?;
 
         let parsed_counts = (
             parse_setup_u64_non_negative(&nest0_str),
             parse_setup_u64_non_negative(&pad_str),
             parse_setup_u64_non_negative(&page_str),
-            parse_setup_u64_non_negative(&line_str),
         );
-        let (nest0_count, pad_count, page_count, extra_line_count) = match parsed_counts {
-            (Ok(n0), Ok(pd), Ok(pg), Ok(ln)) => (n0, pd, pg, ln),
+        let (nest0_count, pad_count, page_count) = match parsed_counts {
+            (Ok(n0), Ok(pd), Ok(pg)) => (n0, pd, pg),
             _ => {
                 if writeln!(
                     out,
@@ -689,13 +687,12 @@ fn prompt_and_confirm_peer_pad_size_spec(
             nest0_count,
             pad_count,
             page_count,
-            extra_line_count,
         ) {
             Ok(valid_spec) => valid_spec,
             Err(RamenError::PadSizeSpecInvalid) => {
                 if writeln!(
                     out,
-                    "\nTotal pad size cannot be 0 lines. Please enter at least 1 line (or 1 page)."
+                    "\nTotal pad size cannot be 0 pages. Please enter at least 1 page (256 lines, 32 KiB)."
                 )
                 .is_err()
                 {
@@ -705,13 +702,16 @@ fn prompt_and_confirm_peer_pad_size_spec(
                 continue;
             }
             Err(RamenError::PadSizeExceedsSetupLimit) => {
+                let max_pages = RAMEN_SETUP_MAX_LINES_PER_PEER
+                    .checked_div(RAMEN_PAD_LINES_PER_PAGE)
+                    .unwrap_or(0);
                 if writeln!(
                     out,
                     "\nRequested size exceeds the per-peer safety limit of {} lines (16 full pads,\n\
-                     or {} files including the share/ copy) to protect disk blocks and filesystem\n\
-                     inodes. Please choose a smaller size—you can always share a fresh padset later.",
+                     or {} page files including the share/ copy). Please choose a smaller size—you\n\
+                     can always share a fresh padset later.",
                     format_ramen_u64_with_commas(RAMEN_SETUP_MAX_LINES_PER_PEER),
-                    format_ramen_u64_with_commas(RAMEN_SETUP_MAX_LINES_PER_PEER.saturating_mul(2))
+                    format_ramen_u64_with_commas(max_pages.saturating_mul(2))
                 )
                 .is_err()
                 {
@@ -724,12 +724,13 @@ fn prompt_and_confirm_peer_pad_size_spec(
         };
 
         let total_lines: u64 = spec.read_pad_size_total_lines()?;
+        let total_pages: u64 = spec.read_pad_size_total_pages()?;
         let total_files: u64 = spec.read_pad_size_total_files_with_share_copy()?;
         let logical_single: u64 = spec.read_pad_size_logical_bytes_single_copy()?;
         let logical_both: u64 = spec.read_pad_size_logical_bytes_with_share_copy()?;
         let disk_single: u64 = spec.read_pad_size_typical_disk_bytes_single_copy()?;
         let disk_both: u64 = spec.read_pad_size_typical_disk_bytes_with_share_copy()?;
-        let [end_nest0, end_pad, end_page, end_line] = spec
+        let [end_nest0, end_pad, end_page, _end_line] = spec
             .read_pad_size_last_inclusive_index()?
             .read_pad_index_bytes()?;
 
@@ -751,25 +752,24 @@ fn prompt_and_confirm_peer_pad_size_spec(
             || writeln!(
                 out,
                 "=== Confirm Outbound Pad Size for {peer} ===\n\n\
-                 Selected breakdown:  {n0} padnest_0 + {pd} pad(s) + {pg} page(s) + {ln} line(s)\n\
+                 Selected breakdown:  {n0} padnest_0 + {pd} pad(s) + {pg} page(s)\n\
                  Total lines/packets: {total_lines}  ({pace})\n\
-                 Contiguous range:    padnest_0_000/pad_000/page_000/line_000\n\
-                                   -> padnest_0_{en0:03}/pad_{epd:03}/page_{epg:03}/line_{eln:03}\n\
-                 Files to write now:  {total_files} files ({total_lines} local send + {total_lines} share copy)\n\
+                 Contiguous pages:    padnest_0_000/pad_000/page_000\n\
+                                   -> padnest_0_{en0:03}/pad_{epd:03}/page_{epg:03} (256 lines/page)\n\
+                 Files to write now:  {total_files} page files ({total_pages} local send + {total_pages} share copy)\n\
                  Raw key data:        {raw_one} per copy  ({raw_two} total while share/ exists)\n\
                  Est. disk ({blk_sz} blocks): ~{disk_one} per copy  (~{disk_two} total while share/ exists)\n",
                 peer = peer_name_str,
                 n0 = format_ramen_u64_with_commas(nest0_count),
                 pd = format_ramen_u64_with_commas(pad_count),
                 pg = format_ramen_u64_with_commas(page_count),
-                ln = format_ramen_u64_with_commas(extra_line_count),
                 total_lines = format_ramen_u64_with_commas(total_lines),
                 pace = yearly_pace_note,
                 en0 = end_nest0,
                 epd = end_pad,
                 epg = end_page,
-                eln = end_line,
                 total_files = format_ramen_u64_with_commas(total_files),
+                total_pages = format_ramen_u64_with_commas(total_pages),
                 raw_one = format_ramen_byte_size_estimate(logical_single),
                 raw_two = format_ramen_byte_size_estimate(logical_both),
                 blk_sz = block_label,
@@ -785,11 +785,12 @@ fn prompt_and_confirm_peer_pad_size_spec(
             && writeln!(
                 out,
                 "WARNING: This padset is larger than 1 full pad ({} lines).\n\
-                 Generating and handing off {} individual files will consume substantial\n\
-                 disk blocks/inodes and take noticeably longer. Remember that you can start\n\
-                 smaller (such as 64 pages or 1 pad) and share a fresh padset anytime.\n",
+                 Generating and handing off {} page files ({} total while share/ exists)\n\
+                 will take noticeably longer to copy. Remember that you can start smaller\n\
+                 (such as 64 pages or 1 pad) and share a fresh padset anytime.\n",
                 format_ramen_u64_with_commas(RAMEN_SETUP_WARN_THRESHOLD_LINES),
-                format_ramen_u64_with_commas(total_files)
+                format_ramen_u64_with_commas(total_files),
+                format_ramen_byte_size_estimate(disk_both)
             )
             .is_err()
         {
@@ -1069,7 +1070,8 @@ fn run_ramen_interactive_setup_wizard() -> Result<(), RamenError> {
                      of synchronized Unique-IDs: Each participant on the remote 'team'\n\
                      has one unique-ID, so what you enter as their peer/collaborator ID'\n\
                      must be the same as what they used as their self_id in their setup\n\
-                     (and in their config TOML-file).\n",
+                     (and in their config TOML-file).\n\
+                     The name needs to be the same as well. (The display name can be anything.)\n\",
                 peer_idx, peer_count
             )
             .is_err()
@@ -1153,13 +1155,15 @@ fn run_ramen_interactive_setup_wizard() -> Result<(), RamenError> {
 
         let pad_size_spec = prompt_and_confirm_peer_pad_size_spec(&mut out, &peer_name_str)?;
         let expected_lines: u64 = pad_size_spec.read_pad_size_total_lines()?;
+        let expected_pages: u64 = pad_size_spec.read_pad_size_total_pages()?;
         let expected_files: u64 = pad_size_spec.read_pad_size_total_files_with_share_copy()?;
         let bounds: RamenPadLineIndex = pad_size_spec.read_pad_size_last_inclusive_index()?;
 
         if writeln!(
             out,
-            "\n  Generating {} lines ({} files total) for {}...",
+            "\n  Generating {} lines across {} page files ({} files total with share/) for {}...",
             format_ramen_u64_with_commas(expected_lines),
+            format_ramen_u64_with_commas(expected_pages),
             format_ramen_u64_with_commas(expected_files),
             peer_name_str
         )
