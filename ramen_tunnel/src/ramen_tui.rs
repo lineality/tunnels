@@ -73,7 +73,7 @@ use std::time::{Duration, Instant};
 // =============================================================================
 
 /// Boot screen greeting displayed top-to-bottom from the top-right corner.
-const RAMEN_BOOT_GREETING: &str = "お目覚めになりましたか";
+const RAMEN_BOOT_GREETING: &str = "ラ｜メン";
 
 /// Delay in milliseconds between each boot-screen character reveal.
 const RAMEN_BOOT_CHAR_DELAY_MILLIS: u64 = 500;

@@ -11,7 +11,7 @@
 /*
 
 麺 = Noodles (men)
-"Are you awake?" or "Did you wake up?"
+"Are you awake?" or "Did you wake up?"　お目覚めになりましたか
 (a polite way to ask in Japanese, often used by hotel staff, caregivers, or hosts).
 
 To Permit the UDP port on each laptop's firewall
