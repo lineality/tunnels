@@ -1,14 +1,14 @@
 # cargo.toml, for ramen_tunnel
 [package]
 name = "ramen_tunnel"
-version = "0.1.3"
+version = "0.1.4"
 edition = "2024"
 
 [dependencies]
 # Used ONLY by src/ramen_tui.rs (MVP-1 rapid-POC exception).
 # src/ramen_tunnel.rs uses the Rust standard library exclusively.
-ratatui = "0.29"
-crossterm = "0.28"
+ratatui = "0.30"
+crossterm = "0.29"
 
 # Explicit production-release settings per Mode & Case Handling policy.
 [profile.release]

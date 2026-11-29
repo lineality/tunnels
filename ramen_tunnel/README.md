@@ -1,3 +1,6 @@
+
+**Note: This 'Ramen' project is a 3-Day Frankenshtein Experiment Build, not a tested-for-years application**
+
 ### Ramen
 - Ramen: It's like an instant messenger, in a terminal.
 - To configure, you manually setup (~once) with shared ip and 'pad' files with your team-members.

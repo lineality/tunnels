@@ -36,16 +36,17 @@ use crate::ramen_tunnel::{
     build_canonical_share_pad_path, build_default_error_log_path, build_profile_config_toml_path,
     burn_authenticated_rx_pad_line_and_prune, consume_next_tx_pad_line_destructive,
     encode_ramen_otp_packet, find_first_available_ramen_pad_index,
-    generate_ramen_otp_padset_with_share_copy, load_ramen_app_config_from_toml,
-    parse_ramen_packet_header_fail_fast, read_current_timestamp_mod_4096_secs,
-    read_rx_pad_line_nondestructive, resolve_current_working_directory,
-    resolve_executable_parent_directory, securely_wipe_and_remove_profile_share_directory,
-    select_nth_profile_directory_from_walk, split_next_utf8_packet_chunk,
-    walk_profile_directories_streaming, write_ramen_app_config_to_toml,
+    generate_ramen_otp_padset_with_share_copy, is_ramen_forbidden_terminal_char,
+    load_ramen_app_config_from_toml, parse_ramen_packet_header_fail_fast,
+    read_current_timestamp_mod_4096_secs, read_rx_pad_line_nondestructive,
+    resolve_current_working_directory, resolve_executable_parent_directory,
+    securely_wipe_and_remove_profile_share_directory, select_nth_profile_directory_from_walk,
+    split_next_utf8_packet_chunk, walk_profile_directories_streaming,
+    write_ramen_app_config_to_toml,
 };
 
 use crossterm::{
-    event::{self, Event, KeyCode, KeyEventKind},
+    event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
@@ -116,6 +117,58 @@ const RAMEN_SETUP_CLEAR_BLANK_LINES: &str = "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\
 /// Maximum attempts allowed when entering and confirming a peer's outbound pad size
 /// during `--setup` (keeps the interactive confirmation loop strictly bounded).
 const RAMEN_SETUP_PAD_SIZE_MAX_ATTEMPTS: usize = 8;
+
+/// High-visibility warning banner shown at Row 0 in debug builds only.
+/// Compiled out of production-release builds completely so zero debug strings
+/// ship in release binaries.
+#[cfg(debug_assertions)]
+const RAMEN_DEBUG_MODE_BANNER_TEXT: &str =
+    "This is DEBUG Binary! Use cargo build --release, --profile release-performance, etc.";
+
+/// Computes the horizontal terminal column for the bottom input bar caret
+/// (`"麺> "` prefix plus `input_text`) so operating system Input Method Editors
+/// anchor their floating kana/kanji pre-edit overlay to the bottom input row
+/// instead of drifting to the last animated cell in a vertical message lane.
+///
+/// Uses saturating arithmetic only and clamps strictly within `input_area`.
+fn compute_ramen_input_cursor_x(input_area: Rect, input_text: &str) -> u16 {
+    // Prefix `"麺> "` occupies 4 terminal cells: 2 ('麺') + 1 ('>') + 1 (' ').
+    let mut display_cols: u16 = 4;
+    for ch in input_text.chars() {
+        let char_cols: u16 = if is_double_width_cjk_char(ch) { 2 } else { 1 };
+        display_cols = display_cols.saturating_add(char_cols);
+    }
+    let max_offset: u16 = input_area.width.saturating_sub(1);
+    input_area.x.saturating_add(display_cols.min(max_offset))
+}
+
+/// Maps an `Esc` command-menu peer selection digit (`'1'..='8'` ASCII or
+/// `'１'..='８'` full-width Japanese Input Method Editor digits) to a 0-based
+/// peer slot index (`0..=7`).
+fn map_ramen_esc_menu_peer_digit_to_slot(ch: char) -> Option<usize> {
+    match ch {
+        '1' | '１' => Some(0),
+        '2' | '２' => Some(1),
+        '3' | '３' => Some(2),
+        '4' | '４' => Some(3),
+        '5' | '５' => Some(4),
+        '6' | '６' => Some(5),
+        '7' | '７' => Some(6),
+        '8' | '８' => Some(7),
+        _ => None,
+    }
+}
+
+/// Returns `true` only if a raw terminal character key event is safe printable
+/// text for the bottom input bar.
+///
+/// Blocks `Control` and `Alt` modifier chords (so presses such as `Control+C` or
+/// `Alt+X` do not insert stray letters) as well as all terminal control and
+/// bidirectional-override characters (`is_ramen_forbidden_terminal_char`).
+fn is_ramen_input_bar_key_char_allowed(ch: char, modifiers: KeyModifiers) -> bool {
+    !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        && !is_ramen_forbidden_terminal_char(ch)
+}
 
 /// Returns `true` for double-width East Asian / CJK / Kana / Fullwidth codepoints.
 fn is_double_width_cjk_char(ch: char) -> bool {
@@ -1498,17 +1551,23 @@ impl RamenVerticalLane {
         self.cursor_row = self.cursor_row.min(safe_rows.saturating_sub(1));
     }
 
-    /// Appends UTF-8 text (plus a full-width space break) into the 250ms reveal queue.
+    /// Appends sanitized UTF-8 text (plus a full-width space break) into the
+    /// 250ms reveal queue, stripping any forbidden terminal control or
+    /// bidirectional-override characters as defense in depth.
     fn enqueue_message_text(&mut self, text: &str) {
         if text.is_empty() {
             return;
         }
+        let mut pushed_any: bool = false;
         for ch in text.chars() {
-            if ch != '\r' {
+            if !is_ramen_forbidden_terminal_char(ch) {
                 self.reveal_queue.push_back(ch);
+                pushed_any = true;
             }
         }
-        self.reveal_queue.push_back('　');
+        if pushed_any {
+            self.reveal_queue.push_back('　');
+        }
     }
 
     /// Releases at most one character from `reveal_queue` every `250ms`.
@@ -1526,18 +1585,17 @@ impl RamenVerticalLane {
         }
     }
 
-    /// Places one character at `(cursor_col_from_right, cursor_row)`, moving
-    /// top-to-bottom, right-to-left, and fading old text to grey on wrap.
+    /// Places one sanitized character at `(cursor_col_from_right, cursor_row)`,
+    /// moving top-to-bottom, right-to-left, and fading old text to grey on wrap.
     fn place_character_at_cursor(&mut self, ch: char, now_millis: u64) {
+        if is_ramen_forbidden_terminal_char(ch) {
+            return;
+        }
+
         for col in self.grid_columns.iter_mut() {
             for cell in col.iter_mut().flatten() {
                 cell.is_newest_head = false;
             }
-        }
-
-        if ch == '\n' {
-            self.advance_to_next_vertical_column();
-            return;
         }
 
         if let Some(col_vec) = self.grid_columns.get_mut(self.cursor_col_from_right)
@@ -2469,8 +2527,34 @@ impl RamenTuiRuntime {
     }
 
     /// Renders the complete Ramen TUI frame.
+    ///
+    /// In debug builds (`#[cfg(debug_assertions)]`), reserves Row 0 for an orange
+    /// debug-binary warning banner so an operator never unknowingly runs a debug
+    /// build in place of a production-release build. In production-release builds,
+    /// that row and banner string are compiled out completely.
     fn render_ramen_frame(&mut self, frame: &mut Frame, now_millis: u64) {
         let full_area: Rect = frame.area();
+
+        #[cfg(debug_assertions)]
+        let main_area: Rect = {
+            let debug_split = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Length(1), Constraint::Min(0)])
+                .split(full_area);
+            let debug_banner_area: Rect = debug_split.first().copied().unwrap_or(full_area);
+            let debug_banner_widget = Paragraph::new(RAMEN_DEBUG_MODE_BANNER_TEXT).style(
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Rgb(235, 125, 0))
+                    .add_modifier(Modifier::BOLD),
+            );
+            frame.render_widget(debug_banner_widget, debug_banner_area);
+            debug_split.get(1).copied().unwrap_or(full_area)
+        };
+
+        #[cfg(not(debug_assertions))]
+        let main_area: Rect = full_area;
+
         let vertical_chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
@@ -2480,13 +2564,13 @@ impl RamenTuiRuntime {
                 Constraint::Length(1),
                 Constraint::Length(1),
             ])
-            .split(full_area);
+            .split(main_area);
 
-        let lights_area: Rect = vertical_chunks.first().copied().unwrap_or(full_area);
-        let lanes_area: Rect = vertical_chunks.get(1).copied().unwrap_or(full_area);
-        let names_area: Rect = vertical_chunks.get(2).copied().unwrap_or(full_area);
-        let info_area: Rect = vertical_chunks.get(3).copied().unwrap_or(full_area);
-        let input_area: Rect = vertical_chunks.get(4).copied().unwrap_or(full_area);
+        let lights_area: Rect = vertical_chunks.first().copied().unwrap_or(main_area);
+        let lanes_area: Rect = vertical_chunks.get(1).copied().unwrap_or(main_area);
+        let names_area: Rect = vertical_chunks.get(2).copied().unwrap_or(main_area);
+        let info_area: Rect = vertical_chunks.get(3).copied().unwrap_or(main_area);
+        let input_area: Rect = vertical_chunks.get(4).copied().unwrap_or(main_area);
 
         let lane_count: usize = self.lanes.len().max(1);
         let lane_width_u16: u16 = lanes_area
@@ -2693,7 +2777,10 @@ impl RamenTuiRuntime {
         frame.render_widget(input_widget, input_area);
 
         if self.command_menu_open {
-            self.render_noodle_shop_command_menu(frame, full_area);
+            self.render_noodle_shop_command_menu(frame, main_area);
+        } else {
+            let cursor_x: u16 = compute_ramen_input_cursor_x(input_area, &self.input_buffer);
+            frame.set_cursor_position((cursor_x, input_area.y));
         }
     }
 
@@ -3009,7 +3096,7 @@ pub fn run_ramen_tunnel_application() -> Result<(), RamenError> {
                                 KeyCode::Esc | KeyCode::Enter => {
                                     runtime.command_menu_open = false;
                                 }
-                                KeyCode::Char('r') | KeyCode::Char('R') => {
+                                KeyCode::Char('r' | 'R' | 'ｒ' | 'Ｒ') => {
                                     runtime.command_menu_open = false;
                                     if terminal_guard.terminal.clear().is_err() {
                                         runtime.record_runtime_error(
@@ -3024,17 +3111,16 @@ pub fn run_ramen_tunnel_application() -> Result<(), RamenError> {
                                             String::from("Terminal redrawn.");
                                     }
                                 }
-                                KeyCode::Char('q') | KeyCode::Char('Q') => {
+                                KeyCode::Char('q' | 'Q' | 'ｑ' | 'Ｑ') => {
                                     should_exit = true;
                                 }
-                                KeyCode::Char(digit_ch) if ('1'..='8').contains(&digit_ch) => {
-                                    if let Some(d) = digit_ch.to_digit(10) {
-                                        let slot_idx: usize =
-                                            usize::try_from(d.saturating_sub(1)).unwrap_or(99);
-                                        if slot_idx < runtime.peer_sessions.len() {
-                                            runtime.trigger_peer_reset_from_menu(slot_idx);
-                                            runtime.command_menu_open = false;
-                                        }
+                                KeyCode::Char(digit_ch) => {
+                                    if let Some(slot_idx) =
+                                        map_ramen_esc_menu_peer_digit_to_slot(digit_ch)
+                                        && slot_idx < runtime.peer_sessions.len()
+                                    {
+                                        runtime.trigger_peer_reset_from_menu(slot_idx);
+                                        runtime.command_menu_open = false;
                                     }
                                 }
                                 _ => {}
@@ -3051,7 +3137,10 @@ pub fn run_ramen_tunnel_application() -> Result<(), RamenError> {
                                     let _ = runtime.input_buffer.pop();
                                 }
                                 KeyCode::Char(ch)
-                                    if runtime.input_buffer.chars().count()
+                                    if is_ramen_input_bar_key_char_allowed(
+                                        ch,
+                                        key_ev.modifiers,
+                                    ) && runtime.input_buffer.chars().count()
                                         < RAMEN_INPUT_MAX_CHARS =>
                                 {
                                     runtime.input_buffer.push(ch);
@@ -3280,5 +3369,107 @@ mod ramen_tui_tests {
             assert!(rx_line.contains("idx=0/0/1/7"));
             assert!(rx_line.contains("pkt_ts=1200 local_ts=1255"));
         }
+    }
+
+    #[test]
+    fn rmn_esc_menu_peer_digit_maps_ascii_and_fullwidth_digits_to_slots() {
+        let ascii_digits = ['1', '2', '3', '4', '5', '6', '7', '8'];
+        let fullwidth_digits = ['１', '２', '３', '４', '５', '６', '７', '８'];
+
+        for (expected_slot, (&ascii_ch, &fw_ch)) in
+            ascii_digits.iter().zip(fullwidth_digits.iter()).enumerate()
+        {
+            assert_eq!(
+                map_ramen_esc_menu_peer_digit_to_slot(ascii_ch),
+                Some(expected_slot)
+            );
+            assert_eq!(
+                map_ramen_esc_menu_peer_digit_to_slot(fw_ch),
+                Some(expected_slot)
+            );
+        }
+
+        for non_peer_ch in ['0', '０', '9', '９', 'q', 'ｑ', 'r', 'ｒ', '麺'] {
+            assert_eq!(map_ramen_esc_menu_peer_digit_to_slot(non_peer_ch), None);
+        }
+    }
+
+    #[test]
+    fn rmn_input_cursor_x_tracks_ascii_and_cjk_widths_and_clamps_to_bounds() {
+        let normal_bar = Rect::new(0, 23, 80, 1);
+        assert_eq!(compute_ramen_input_cursor_x(normal_bar, ""), 4);
+        assert_eq!(compute_ramen_input_cursor_x(normal_bar, "abc"), 7);
+        assert_eq!(compute_ramen_input_cursor_x(normal_bar, "あa麺"), 9);
+
+        let offset_bar = Rect::new(5, 23, 20, 1);
+        assert_eq!(compute_ramen_input_cursor_x(offset_bar, ""), 9);
+        assert_eq!(
+            compute_ramen_input_cursor_x(offset_bar, &"麺".repeat(30)),
+            24
+        );
+
+        let zero_width_bar = Rect::new(5, 23, 0, 1);
+        assert_eq!(compute_ramen_input_cursor_x(zero_width_bar, "あ"), 5);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn rmn_debug_mode_banner_text_is_present_in_debug_builds() {
+        assert!(RAMEN_DEBUG_MODE_BANNER_TEXT.contains("DEBUG"));
+    }
+
+    #[test]
+    fn rmn_input_bar_key_filter_blocks_modifiers_and_control_characters() {
+        assert!(is_ramen_input_bar_key_char_allowed('a', KeyModifiers::NONE));
+        assert!(is_ramen_input_bar_key_char_allowed(
+            'A',
+            KeyModifiers::SHIFT
+        ));
+        assert!(is_ramen_input_bar_key_char_allowed(
+            '麺',
+            KeyModifiers::NONE
+        ));
+        assert!(is_ramen_input_bar_key_char_allowed(
+            '　',
+            KeyModifiers::NONE
+        ));
+
+        assert!(!is_ramen_input_bar_key_char_allowed(
+            'c',
+            KeyModifiers::CONTROL
+        ));
+        assert!(!is_ramen_input_bar_key_char_allowed('x', KeyModifiers::ALT));
+        assert!(!is_ramen_input_bar_key_char_allowed(
+            '\x1b',
+            KeyModifiers::NONE
+        ));
+        assert!(!is_ramen_input_bar_key_char_allowed(
+            '\t',
+            KeyModifiers::NONE
+        ));
+        assert!(!is_ramen_input_bar_key_char_allowed(
+            '\n',
+            KeyModifiers::NONE
+        ));
+        assert!(!is_ramen_input_bar_key_char_allowed(
+            '\u{009B}',
+            KeyModifiers::NONE
+        ));
+        assert!(!is_ramen_input_bar_key_char_allowed(
+            '\u{202E}',
+            KeyModifiers::NONE
+        ));
+    }
+
+    #[test]
+    fn rmn_vertical_lane_enqueue_strips_forbidden_control_and_bidi_characters() {
+        let mut lane = RamenVerticalLane::create_vertical_lane(String::from("bob"), Some(0));
+        lane.enqueue_message_text("\x1b[31mあ\n\t\u{202E}い\x07");
+        let queued: String = lane.reveal_queue.iter().collect();
+        assert_eq!(queued, "[31mあい　");
+
+        let mut empty_lane = RamenVerticalLane::create_vertical_lane(String::from("bob"), Some(0));
+        empty_lane.enqueue_message_text("\x1b\x07\n\u{009B}\u{202E}");
+        assert!(empty_lane.reveal_queue.is_empty());
     }
 }

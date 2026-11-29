@@ -279,6 +279,7 @@ pub enum RamenError {
     PacketPayloadTooLong = 37,
     PacketPayloadContainsNulByte = 38,
     PacketResetActionInvalid = 39,
+    PacketPayloadContainsControlChar = 40,
 
     EntropySourceOpenFailed = 60,
     EntropySourceReadFailed = 61,
@@ -411,6 +412,7 @@ impl RamenError {
             | RamenError::PacketPayloadTooLong
             | RamenError::PacketPayloadContainsNulByte
             | RamenError::PacketResetActionInvalid
+            | RamenError::PacketPayloadContainsControlChar
             | RamenError::EntropySourceOpenFailed
             | RamenError::EntropySourceReadFailed
             | RamenError::ClockBeforeUnixEpoch
@@ -552,6 +554,35 @@ impl std::fmt::Display for RamenError {
     }
 }
 
+/// Returns `true` if `ch` is a non-printable control character or terminal-spoofing
+/// format character that must be blocked across raw keyboard input, wire payloads,
+/// display names, and vertical lane rendering.
+///
+/// ## Project Context
+/// Ramen renders directly to a raw terminal (currently via `ratatui`/`crossterm`,
+/// and eventually a vanilla-Rust raw terminal). Unfiltered C0 (`U+0000..=U+001F`,
+/// including Escape `0x1B`, Bell, Backspace, Tab, Carriage Return, and Line Feed),
+/// Delete (`U+007F`), and 8-bit C1 (`U+0080..=U+009F`, including `0x9B` CSI and
+/// `0x9D` OSC) characters can be interpreted as live terminal commands. Unicode
+/// bidirectional overrides, line/paragraph separators, and byte-order marks can
+/// visually spoof or scramble terminal cells. Standard printable ASCII, Japanese
+/// Hiragana, Katakana, Kanji, punctuation, and full-width space (`'　'`) all return
+/// `false`.
+pub fn is_ramen_forbidden_terminal_char(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{061C}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
+}
+
 // =============================================================================
 // PART 3: ENFORCED CUSTOM TYPES (Private Fields + Complement Rechecks)
 // =============================================================================
@@ -563,7 +594,7 @@ mod ramen_validated_types {
         RAMEN_DEFAULT_TUI_TEXT_RGB, RAMEN_DISPLAY_NAME_MAX_BYTES, RAMEN_IDENTITY_NAME_MAX_BYTES,
         RAMEN_INDEX_LOW6_MASK, RAMEN_MAX_PEERS, RAMEN_PAD_LINE_SIZE, RAMEN_PAD_LINES_PER_NEST0,
         RAMEN_PAD_LINES_PER_PAD, RAMEN_PAD_LINES_PER_PAGE, RAMEN_PAD_PAGE_FILE_MAX_BYTES,
-        RAMEN_SETUP_MAX_LINES_PER_PEER, RamenError,
+        RAMEN_SETUP_MAX_LINES_PER_PEER, RamenError, is_ramen_forbidden_terminal_char,
     };
 
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -924,7 +955,9 @@ mod ramen_validated_types {
             let bytes: &[u8] = trimmed.as_bytes();
             if bytes.is_empty()
                 || bytes.len() > RAMEN_DISPLAY_NAME_MAX_BYTES
-                || trimmed.chars().any(|ch| ch.is_control() || ch == '"')
+                || trimmed
+                    .chars()
+                    .any(|ch| is_ramen_forbidden_terminal_char(ch) || ch == '"')
             {
                 #[cfg(debug_assertions)]
                 eprintln!(
@@ -974,7 +1007,9 @@ mod ramen_validated_types {
                 .all(|&b| b == 0);
             let content_ok: bool = match self.display_bytes.get(..self.display_len) {
                 Some(active) => match std::str::from_utf8(active) {
-                    Ok(s) => s.chars().all(|ch| !ch.is_control() && ch != '"'),
+                    Ok(s) => s
+                        .chars()
+                        .all(|ch| !is_ramen_forbidden_terminal_char(ch) && ch != '"'),
                     Err(_) => false,
                 },
                 None => false,
@@ -4601,6 +4636,12 @@ pub fn encode_ramen_otp_packet(
     if msg_bytes.contains(&0x00) {
         return Err(RamenError::PacketPayloadContainsNulByte);
     }
+    if utf8_message_text
+        .chars()
+        .any(is_ramen_forbidden_terminal_char)
+    {
+        return Err(RamenError::PacketPayloadContainsControlChar);
+    }
 
     let idx_bytes = frame_meta.frame_pad_index.read_pad_index_bytes()?;
     let sender_u8 = frame_meta.frame_sender_id.read_collaborator_id_u8()?;
@@ -4756,8 +4797,12 @@ pub fn authenticate_and_decode_ramen_packet(
     let text_slice = payload_bytes
         .get(..payload_len)
         .ok_or(RamenError::PacketPayloadInvalidUtf8)?;
-    if std::str::from_utf8(text_slice).is_err() {
-        return Err(RamenError::PacketPayloadInvalidUtf8);
+    let decoded_text: &str = match std::str::from_utf8(text_slice) {
+        Ok(valid_utf8) => valid_utf8,
+        Err(_) => return Err(RamenError::PacketPayloadInvalidUtf8),
+    };
+    if decoded_text.chars().any(is_ramen_forbidden_terminal_char) {
+        return Err(RamenError::PacketPayloadContainsControlChar);
     }
 
     Ok(RamenDecodedPacket {
@@ -6706,5 +6751,87 @@ mod ramen_otp_tests {
         assert_eq!(consumed.read_pad_index_bytes().unwrap(), [0, 0, 0, 1]);
         // Both line 0 (crashed tail) and line 1 are now trimmed.
         assert_eq!(fs::metadata(&page0).unwrap().len(), 32_768 - 2 * 128);
+    }
+
+    #[test]
+    fn rmn_forbidden_terminal_char_blocks_controls_and_bidi_while_allowing_printable_text() {
+        let forbidden = [
+            '\0', '\x07', '\x08', '\t', '\n', '\r', '\x1b', '\x7f', '\u{0085}', '\u{009B}',
+            '\u{009D}', '\u{061C}', '\u{200E}', '\u{200F}', '\u{2028}', '\u{2029}', '\u{202A}',
+            '\u{202E}', '\u{2066}', '\u{2069}', '\u{FEFF}',
+        ];
+        for ch in forbidden {
+            assert!(
+                is_ramen_forbidden_terminal_char(ch),
+                "expected {:?} to be forbidden",
+                ch
+            );
+        }
+
+        let allowed = ['a', 'Z', '0', ' ', '\\', '　', 'あ', 'ラ', '麺', '。', '１'];
+        for ch in allowed {
+            assert!(
+                !is_ramen_forbidden_terminal_char(ch),
+                "expected {:?} to be allowed",
+                ch
+            );
+        }
+
+        // Display names also reject Unicode bidirectional overrides (code 127).
+        let disp_err = RamenDisplayName::parse_display_name_text("麺\u{202E}客").unwrap_err();
+        assert_eq!(disp_err, RamenError::ConfigDisplayNameInvalid);
+        assert_eq!(disp_err.ramen_error_code(), 127);
+    }
+
+    #[test]
+    fn rmn_encode_and_decode_reject_control_and_bidi_chars_with_code_40() {
+        let zero_pad = [0u8; RAMEN_PAD_LINE_SIZE];
+        let meta = RamenOutboundFrameMeta {
+            frame_pad_index: RamenPadLineIndex::from_pad_index_u32(1),
+            frame_sender_id: RamenCollaboratorId::parse_collaborator_id_u8(1).unwrap(),
+            frame_timestamp_mod_4096: 100,
+            frame_confirmed_index_low6: 0,
+            frame_reset_action: RamenResetAction::NoPeerPacketYet,
+            frame_confirmed_rolling_byte: 0,
+        };
+        let mut wire = [0u8; RAMEN_PACKET_SIZE];
+
+        for hostile_text in [
+            "\x1b[31mFAKE",
+            "line1\nline2",
+            "col\tbreak",
+            "bell\x07ring",
+            "\u{009B}2J",
+            "spoof\u{202E}txt",
+        ] {
+            let err =
+                encode_ramen_otp_packet(&meta, hostile_text, &zero_pad, &mut wire).unwrap_err();
+            assert_eq!(err, RamenError::PacketPayloadContainsControlChar);
+            assert_eq!(err.ramen_error_code(), 40);
+        }
+
+        // Even with a valid Poly1305 tag, inbound payloads with control or BiDi bytes fail with RMN-40.
+        let packed_st = (1u16 << 12) | 100u16;
+        for raw_payload in [
+            b"\x1b[31mHI".as_slice(),
+            "\u{009B}2J".as_bytes(),
+            "ok\u{202E}no".as_bytes(),
+        ] {
+            let mut crafted = [0u8; RAMEN_PACKET_SIZE];
+            crafted[4..6].copy_from_slice(&packed_st.to_be_bytes());
+            crafted[RAMEN_PAYLOAD_OFFSET..RAMEN_PAYLOAD_OFFSET + raw_payload.len()]
+                .copy_from_slice(raw_payload);
+            let tag = compute_poly1305_tag_rfc8439(
+                &[0u8; RAMEN_PAD_MAC_KEY_LEN],
+                &crafted[0..RAMEN_MAC_COVERED_LEN],
+            )
+            .unwrap();
+            crafted[RAMEN_TAG_OFFSET..RAMEN_PACKET_SIZE].copy_from_slice(&tag);
+
+            let hdr = parse_ramen_packet_header_fail_fast(&crafted, 100).unwrap();
+            let err = authenticate_and_decode_ramen_packet(&crafted, hdr, &zero_pad).unwrap_err();
+            assert_eq!(err, RamenError::PacketPayloadContainsControlChar);
+            assert_eq!(err.ramen_error_code(), 40);
+        }
     }
 }
