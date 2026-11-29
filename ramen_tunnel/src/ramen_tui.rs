@@ -1263,34 +1263,34 @@ fn run_ramen_interactive_setup_wizard() -> Result<(), RamenError> {
         prompt_setup_line("Press Enter to proceed to pad-handoff instructions", "")?;
 
     if out
-            .write_all(RAMEN_SETUP_CLEAR_BLANK_LINES.as_bytes())
-            .is_err()
-            || writeln!(
-                out,
-                "=== Pad Handoff Instructions ===\n\n\
-                 IMPORTANT FOREWARNING (OTP BURN POLICY):\n\
-                   Share the pad copies inside {}/{}/ with your collaborators BEFORE booting Ramen.\n\
+        .write_all(RAMEN_SETUP_CLEAR_BLANK_LINES.as_bytes())
+        .is_err()
+        || writeln!(
+            out,
+            "=== Pad Handoff Instructions ===\n\
+                 IMPORTANT FOREWARNING (OTP BURN POLICY): Share the pad copies inside\n\
+                 {}/{}/ with your collaborators BEFORE booting Ramen.\n\
                    On startup, Ramen automatically zero-overwrites and deletes {}/{}/\n\
                    before starting any OTP network process.\n\n\
                  HANDOFF INSTRUCTIONS:",
-                profile_dir.read_absolute_path_str()?,
-                RAMEN_SHARE_DIR_NAME,
-                profile_dir.read_absolute_path_str()?,
-                RAMEN_SHARE_DIR_NAME
-            )
-            .is_err()
-        {
-            return Err(RamenError::SetupStdoutWriteFailed);
-        }
+            profile_dir.read_absolute_path_str()?,
+            RAMEN_SHARE_DIR_NAME,
+            profile_dir.read_absolute_path_str()?,
+            RAMEN_SHARE_DIR_NAME
+        )
+        .is_err()
+    {
+        return Err(RamenError::SetupStdoutWriteFailed);
+    }
 
     for (peer_name, share_path, recv_path) in share_handoff_notes.iter() {
         if writeln!(
             out,
             "  With {}:\n\
-             \x20   - Give {} the share copy at:\
+             \x20   - Give {} the share copy at:\n\
              \x20       {}\n\
              \x20     ({} saves it inside their profile at remote_collab/{}/{}_to_{}_pad/)\n\
-             \x20   - Place the pad {} gives you at:\
+             \x20   - Place the pad {} gives you at:\n\
              \x20       {}",
             peer_name,
             peer_name,
@@ -1309,7 +1309,7 @@ fn run_ramen_interactive_setup_wizard() -> Result<(), RamenError> {
     }
 
     if is_exe_parent_default {
-        if writeln!(out, "\nAfter sharing your pads, launch with:\n  ramen").is_err() {
+        if writeln!(out, "After sharing your pads, launch with:\n  ramen").is_err() {
             return Err(RamenError::SetupStdoutWriteFailed);
         }
     } else if writeln!(
