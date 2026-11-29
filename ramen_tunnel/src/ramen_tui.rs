@@ -629,7 +629,7 @@ fn prompt_and_confirm_peer_pad_size_spec(
                  32  pg =  8,192 (~22 packets/day for 1 year)    64   1.0 MiB |  2.0 MiB\n\
                  64  pg = 16,384 (~45 packets/day; recommended) 128   2.0 MiB |  4.0 MiB\n\
                  128 pg = 32,768 (~90 packets/day for 1 year)   256   4.0 MiB |  8.0 MiB\n\
-                 1 Pad  = 65,536 (~180 packets/day; heavy use)  512   8.0 MiB | 16.0 MiB\n\
+                 1 Pad  = 65,536 (~180 packets/day; heavy use)  512   8.0 MiB | 16.0 MiB\n\n\
                  NOTE ON DISK SIZE & SHARING:\n\
                  - Each {page_sz} page_NNN file aligns exactly to {block_sz} disk blocks (~1x raw size), and setup writes 2 copies (local send pad + share/ handoff copy).\n\
                  - Do not oversize up front: a fresh padset can always be generated and shared later.\n\
@@ -1069,9 +1069,9 @@ fn run_ramen_interactive_setup_wizard() -> Result<(), RamenError> {
                      Your self-ID and their remote-collaborator-ID are in the same system\n\
                      of synchronized Unique-IDs: Each participant on the remote 'team'\n\
                      has one unique-ID, so what you enter as their peer/collaborator ID'\n\
+                     and as their user-name (the display name can be anything)\n\
                      must be the same as what they used as their self_id in their setup\n\
-                     (and in their config TOML-file).\n\
-                     The name needs to be the same as well. (The display name can be anything.)\n\",
+                     (and in their config TOML-file).\n",
                 peer_idx, peer_count
             )
             .is_err()
