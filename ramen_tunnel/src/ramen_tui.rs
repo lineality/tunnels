@@ -18,13 +18,13 @@
 //!   UTF-8 input bar, and `Esc` noodle-shop command menu.
 
 use crate::ramen_tunnel::{
-    RAMEN_ABSOLUTE_PATH_MAX_BYTES, RAMEN_DEFAULT_TUI_INFO_RGB, RAMEN_DEFAULT_TUI_INPUT_RGB,
-    RAMEN_DEFAULT_TUI_TEXT_RGB, RAMEN_ERROR_CODE_MAX_DIGITS, RAMEN_LOCAL_USERS_DIR_NAME,
-    RAMEN_MAX_PEERS, RAMEN_PACKET_SIZE, RAMEN_PAD_LINE_SIZE, RAMEN_PAD_LINES_PER_NEST0,
-    RAMEN_PAD_LINES_PER_PAD, RAMEN_PAD_LINES_PER_PAGE, RAMEN_PAD_TYPICAL_FS_BLOCK_BYTES,
-    RAMEN_PAYLOAD_LEN, RAMEN_PROFILES_DIR_NAME, RAMEN_REMOTE_COLLAB_DIR_NAME,
-    RAMEN_SETUP_MAX_LINES_PER_PEER, RAMEN_SETUP_WARN_THRESHOLD_LINES, RAMEN_SHARE_DIR_NAME,
-    RAMEN_SOCKET_RECV_BUFFER_BYTES, RAMEN_SOCKET_SEND_BACKOFF_MILLIS,
+    RAMEN_ABSOLUTE_PATH_MAX_BYTES, RAMEN_DEFAULT_TUI_INFO_BG_RGB, RAMEN_DEFAULT_TUI_INFO_RGB,
+    RAMEN_DEFAULT_TUI_INPUT_RGB, RAMEN_DEFAULT_TUI_TEXT_RGB, RAMEN_ERROR_CODE_MAX_DIGITS,
+    RAMEN_LOCAL_USERS_DIR_NAME, RAMEN_MAX_PEERS, RAMEN_PACKET_SIZE, RAMEN_PAD_LINE_SIZE,
+    RAMEN_PAD_LINES_PER_NEST0, RAMEN_PAD_LINES_PER_PAD, RAMEN_PAD_LINES_PER_PAGE,
+    RAMEN_PAD_TYPICAL_FS_BLOCK_BYTES, RAMEN_PAYLOAD_LEN, RAMEN_PROFILES_DIR_NAME,
+    RAMEN_REMOTE_COLLAB_DIR_NAME, RAMEN_SETUP_MAX_LINES_PER_PEER, RAMEN_SETUP_WARN_THRESHOLD_LINES,
+    RAMEN_SHARE_DIR_NAME, RAMEN_SOCKET_RECV_BUFFER_BYTES, RAMEN_SOCKET_SEND_BACKOFF_MILLIS,
     RAMEN_SOCKET_SEND_MAX_ATTEMPTS, RamenAbsolutePath, RamenAppConfig, RamenCollaboratorId,
     RamenDeliveryBatch, RamenDisplayName, RamenEndpoint, RamenError, RamenIdentityName,
     RamenIpAddress, RamenIpProtocolFamily, RamenOutboundFrameMeta, RamenPadLineIndex,
@@ -650,11 +650,11 @@ fn prompt_and_confirm_peer_pad_size_spec(
             format_ramen_u64_with_commas(RAMEN_PAD_LINES_PER_NEST0)
         );
         let pad_prompt = format!(
-            "Full pads ({} lines = 256 pages each)",
+            "Full pads ({} lines = 256 full pages each)",
             format_ramen_u64_with_commas(RAMEN_PAD_LINES_PER_PAD)
         );
         let page_prompt = format!(
-            "Additional pages ({} lines each; 64 = ~1 yr moderate, 1 = quick test)",
+            "How many full pages ({} lines each; 64 = ~1 yr moderate, 1 = quick test)",
             format_ramen_u64_with_commas(RAMEN_PAD_LINES_PER_PAGE)
         );
 
@@ -1709,13 +1709,137 @@ fn run_ramen_boot_screen(guard: &mut RamenRawTerminalGuard) -> Result<(), RamenE
 // =============================================================================
 
 /// Bounded event handed from the background UDP receive thread to the TUI thread.
+///
+/// Diagnostic fields on `WrongLength` and `SocketReadError` are compiled strictly
+/// under `#[cfg(debug_assertions)]` so production-release builds carry zero extra
+/// metadata or IP addresses on error events.
 enum RamenRxThreadEvent {
     Datagram {
         datagram_bytes: [u8; RAMEN_PACKET_SIZE],
         remote_addr: SocketAddr,
     },
-    WrongLength,
-    SocketReadError,
+    WrongLength {
+        #[cfg(debug_assertions)]
+        received_bytes: usize,
+        #[cfg(debug_assertions)]
+        remote_addr: SocketAddr,
+    },
+    SocketReadError {
+        #[cfg(debug_assertions)]
+        error_kind: io::ErrorKind,
+        #[cfg(debug_assertions)]
+        raw_os_error: Option<i32>,
+    },
+}
+
+/// Stack-only diagnostic detail slot for outbound UDP send failures.
+///
+/// Compiles to `0` bytes in production-release builds; in debug builds, captures
+/// the failing pipeline stage, destination address, OS `ErrorKind`, errno, partial
+/// write byte count, and attempt count for `ramen_error.log`.
+#[derive(Copy, Clone, Default)]
+struct RamenTxSendDebugDetail {
+    #[cfg(debug_assertions)]
+    stage: &'static str,
+    #[cfg(debug_assertions)]
+    destination: Option<SocketAddr>,
+    #[cfg(debug_assertions)]
+    io_error_kind: Option<io::ErrorKind>,
+    #[cfg(debug_assertions)]
+    raw_os_error: Option<i32>,
+    #[cfg(debug_assertions)]
+    partial_bytes_written: Option<usize>,
+    #[cfg(debug_assertions)]
+    attempts_made: u32,
+}
+
+#[cfg(debug_assertions)]
+impl RamenTxSendDebugDetail {
+    fn format_tx_debug_log_context(&self, call_site: &str, peer_slot: usize) -> String {
+        let mut out = format!(
+            "{} peer={} stage={}",
+            call_site,
+            peer_slot,
+            if self.stage.is_empty() {
+                "unknown"
+            } else {
+                self.stage
+            }
+        );
+        if let Some(dst) = self.destination {
+            out.push_str(&format!(" dst={}", dst));
+        }
+        if self.attempts_made > 0 {
+            out.push_str(&format!(" tries={}", self.attempts_made));
+        }
+        if let Some(kind) = self.io_error_kind {
+            out.push_str(&format!(" kind={:?}", kind));
+        }
+        if let Some(os_code) = self.raw_os_error {
+            out.push_str(&format!(" os={}", os_code));
+        }
+        if let Some(written) = self.partial_bytes_written {
+            out.push_str(&format!(" wrote={}/{}", written, RAMEN_PACKET_SIZE));
+        }
+        out
+    }
+}
+
+/// Stack-only diagnostic detail slot for dropped inbound UDP datagrams.
+///
+/// Compiles to `0` bytes in production-release builds; in debug builds, captures
+/// the failing pipeline stage, source address, header sender ID, pad index, and
+/// circular 12-bit timestamps for `ramen_error.log` (readable live via `tail -f`).
+#[derive(Copy, Clone, Default)]
+struct RamenRxDropDebugDetail {
+    #[cfg(debug_assertions)]
+    stage: &'static str,
+    #[cfg(debug_assertions)]
+    local_ts_mod_4096: u16,
+    #[cfg(debug_assertions)]
+    packet_ts_mod_4096: Option<u16>,
+    #[cfg(debug_assertions)]
+    sender_id_u8: Option<u8>,
+    #[cfg(debug_assertions)]
+    peer_slot: Option<usize>,
+    #[cfg(debug_assertions)]
+    pad_index_bytes: Option<[u8; 4]>,
+    #[cfg(debug_assertions)]
+    highest_rx_u32: Option<u32>,
+}
+
+#[cfg(debug_assertions)]
+impl RamenRxDropDebugDetail {
+    fn format_rx_debug_log_context(&self, remote_addr: SocketAddr) -> String {
+        let mut out = format!(
+            "rx_drop stage={} src={}",
+            if self.stage.is_empty() {
+                "unknown"
+            } else {
+                self.stage
+            },
+            remote_addr
+        );
+        if let Some(slot) = self.peer_slot {
+            out.push_str(&format!(" peer={}", slot));
+        }
+        if let Some(sender) = self.sender_id_u8 {
+            out.push_str(&format!(" sender={}", sender));
+        }
+        if let Some([n0, pd, pg, ln]) = self.pad_index_bytes {
+            out.push_str(&format!(" idx={}/{}/{}/{}", n0, pd, pg, ln));
+        }
+        if let Some(pkt_ts) = self.packet_ts_mod_4096 {
+            out.push_str(&format!(
+                " pkt_ts={} local_ts={}",
+                pkt_ts, self.local_ts_mod_4096
+            ));
+        }
+        if let Some(highest) = self.highest_rx_u32 {
+            out.push_str(&format!(" hi_rx={}", highest));
+        }
+        out
+    }
 }
 
 /// Spawns the background UDP receive thread. Runs until `shutdown_flag` is set.
@@ -1733,8 +1857,14 @@ fn spawn_ramen_udp_receive_thread(
             match rx_socket.recv_from(&mut recv_buf) {
                 Ok((byte_count, remote_addr)) => {
                     if byte_count != RAMEN_PACKET_SIZE {
+                        let wrong_len_event = RamenRxThreadEvent::WrongLength {
+                            #[cfg(debug_assertions)]
+                            received_bytes: byte_count,
+                            #[cfg(debug_assertions)]
+                            remote_addr,
+                        };
                         if let Err(TrySendError::Disconnected(_)) =
-                            rx_sender.try_send(RamenRxThreadEvent::WrongLength)
+                            rx_sender.try_send(wrong_len_event)
                         {
                             break;
                         }
@@ -1761,9 +1891,13 @@ fn spawn_ramen_udp_receive_thread(
                     ) {
                         continue;
                     }
-                    if let Err(TrySendError::Disconnected(_)) =
-                        rx_sender.try_send(RamenRxThreadEvent::SocketReadError)
-                    {
+                    let read_err_event = RamenRxThreadEvent::SocketReadError {
+                        #[cfg(debug_assertions)]
+                        error_kind: io_err.kind(),
+                        #[cfg(debug_assertions)]
+                        raw_os_error: io_err.raw_os_error(),
+                    };
+                    if let Err(TrySendError::Disconnected(_)) = rx_sender.try_send(read_err_event) {
                         break;
                     }
                     thread::sleep(Duration::from_millis(10));
@@ -1789,15 +1923,32 @@ fn send_ramen_datagram_with_retry(
     tx_socket: &UdpSocket,
     destination: SocketAddr,
     packet: &[u8; RAMEN_PACKET_SIZE],
+    _debug_detail: &mut RamenTxSendDebugDetail,
 ) -> Result<(), RamenError> {
     let mut last_err: RamenError = RamenError::SocketWriteFailed;
     for attempt in 1..=RAMEN_SOCKET_SEND_MAX_ATTEMPTS {
+        #[cfg(debug_assertions)]
+        {
+            _debug_detail.attempts_made = attempt;
+        }
         match tx_socket.send_to(packet, destination) {
             Ok(written) if written == RAMEN_PACKET_SIZE => return Ok(()),
-            Ok(_) => {
+            Ok(_written) => {
+                #[cfg(debug_assertions)]
+                {
+                    _debug_detail.partial_bytes_written = Some(_written);
+                    _debug_detail.io_error_kind = None;
+                    _debug_detail.raw_os_error = None;
+                }
                 last_err = RamenError::SocketSendIncomplete;
             }
-            Err(_) => {
+            Err(_io_err) => {
+                #[cfg(debug_assertions)]
+                {
+                    _debug_detail.io_error_kind = Some(_io_err.kind());
+                    _debug_detail.raw_os_error = _io_err.raw_os_error();
+                    _debug_detail.partial_bytes_written = None;
+                }
                 last_err = RamenError::SocketWriteFailed;
             }
         }
@@ -1853,7 +2004,12 @@ impl RamenTuiRuntime {
         peer_slot: usize,
         utf8_chunk: &str,
         explicit_control_action: Option<RamenResetAction>,
+        _debug_detail: &mut RamenTxSendDebugDetail,
     ) -> Result<(), RamenError> {
+        #[cfg(debug_assertions)]
+        {
+            _debug_detail.stage = "resolve_peer";
+        }
         let self_id: RamenCollaboratorId = self.app_config.read_local_self_id()?;
         let peer_record: &RamenPeerConfigRecord = self
             .app_config
@@ -1865,6 +2021,11 @@ impl RamenTuiRuntime {
                 .borrow_peer_endpoint()
                 .read_endpoint_socket_addr()?,
         };
+        #[cfg(debug_assertions)]
+        {
+            _debug_detail.destination = Some(destination);
+            _debug_detail.stage = "session_state";
+        }
         let send_pad_root: &RamenAbsolutePath = peer_record.borrow_peer_tx_pad_root();
 
         let (conf_low6, reset_action, conf_rolling): (u8, RamenResetAction, u8) =
@@ -1873,9 +2034,17 @@ impl RamenTuiRuntime {
                 None => return Err(RamenError::SessionPeerSlotNotFound),
             };
 
+        #[cfg(debug_assertions)]
+        {
+            _debug_detail.stage = "clock";
+        }
         let ts_mod_4096: u16 = read_current_timestamp_mod_4096_secs()?;
 
         // Asymmetric sender rule: read 128-byte send_pad line & IMMEDIATELY burn before send.
+        #[cfg(debug_assertions)]
+        {
+            _debug_detail.stage = "consume_tx_pad";
+        }
         let mut pad_line: [u8; RAMEN_PAD_LINE_SIZE] = [0u8; RAMEN_PAD_LINE_SIZE];
         let used_pad_index: RamenPadLineIndex =
             consume_next_tx_pad_line_destructive(send_pad_root, &mut pad_line)?;
@@ -1888,10 +2057,18 @@ impl RamenTuiRuntime {
             frame_reset_action: reset_action,
             frame_confirmed_rolling_byte: conf_rolling,
         };
+        #[cfg(debug_assertions)]
+        {
+            _debug_detail.stage = "encode_packet";
+        }
         let mut wire_packet: [u8; RAMEN_PACKET_SIZE] = [0u8; RAMEN_PACKET_SIZE];
         let zero_padded_payload: [u8; RAMEN_PAYLOAD_LEN] =
             encode_ramen_otp_packet(&frame_meta, utf8_chunk, &pad_line, &mut wire_packet)?;
 
+        #[cfg(debug_assertions)]
+        {
+            _debug_detail.stage = "record_outbound";
+        }
         if let Some(session) = self.peer_sessions.get_mut(peer_slot) {
             session.record_outbound_sent_packet(
                 used_pad_index,
@@ -1900,7 +2077,11 @@ impl RamenTuiRuntime {
             )?;
         }
 
-        send_ramen_datagram_with_retry(&self.tx_socket, destination, &wire_packet)
+        #[cfg(debug_assertions)]
+        {
+            _debug_detail.stage = "udp_send";
+        }
+        send_ramen_datagram_with_retry(&self.tx_socket, destination, &wire_packet, _debug_detail)
     }
 
     /// Broadcasts the current user input bar whole-channel to every configured peer.
@@ -1940,8 +2121,20 @@ impl RamenTuiRuntime {
                 break;
             }
             for peer_slot in 0..peer_count {
-                if let Err(send_err) = self.send_one_packet_to_peer_slot(peer_slot, chunk, None) {
-                    self.record_runtime_error(send_err, "tx_send_to_peer");
+                let mut tx_debug = RamenTxSendDebugDetail::default();
+                if let Err(send_err) =
+                    self.send_one_packet_to_peer_slot(peer_slot, chunk, None, &mut tx_debug)
+                {
+                    #[cfg(debug_assertions)]
+                    {
+                        let detail =
+                            tx_debug.format_tx_debug_log_context("tx_send_to_peer", peer_slot);
+                        self.record_runtime_error(send_err, &detail);
+                    }
+                    #[cfg(not(debug_assertions))]
+                    {
+                        self.record_runtime_error(send_err, "");
+                    }
                     self.info_bar_message = format_terse_ramen_error_badge(send_err);
                 }
             }
@@ -1957,17 +2150,59 @@ impl RamenTuiRuntime {
                     datagram_bytes,
                     remote_addr,
                 }) => {
-                    if let Err(drop_err) =
-                        self.process_one_inbound_datagram(&datagram_bytes, remote_addr, now_millis)
-                    {
-                        self.record_runtime_error(drop_err, "rx_drop");
+                    let mut rx_debug = RamenRxDropDebugDetail::default();
+                    if let Err(drop_err) = self.process_one_inbound_datagram(
+                        &datagram_bytes,
+                        remote_addr,
+                        now_millis,
+                        &mut rx_debug,
+                    ) {
+                        #[cfg(debug_assertions)]
+                        {
+                            let detail = rx_debug.format_rx_debug_log_context(remote_addr);
+                            self.record_runtime_error(drop_err, &detail);
+                        }
+                        #[cfg(not(debug_assertions))]
+                        {
+                            self.record_runtime_error(drop_err, "");
+                        }
                     }
                 }
-                Ok(RamenRxThreadEvent::WrongLength) => {
-                    self.record_runtime_error(RamenError::PacketWrongLength, "rx_wrong_length");
+                Ok(RamenRxThreadEvent::WrongLength {
+                    #[cfg(debug_assertions)]
+                    received_bytes,
+                    #[cfg(debug_assertions)]
+                    remote_addr,
+                }) => {
+                    #[cfg(debug_assertions)]
+                    {
+                        let detail = format!(
+                            "rx_wrong_length src={} bytes={} expected={}",
+                            remote_addr, received_bytes, RAMEN_PACKET_SIZE
+                        );
+                        self.record_runtime_error(RamenError::PacketWrongLength, &detail);
+                    }
+                    #[cfg(not(debug_assertions))]
+                    {
+                        self.record_runtime_error(RamenError::PacketWrongLength, "");
+                    }
                 }
-                Ok(RamenRxThreadEvent::SocketReadError) => {
-                    self.record_runtime_error(RamenError::SocketReadFailed, "rx_socket_read");
+                Ok(RamenRxThreadEvent::SocketReadError {
+                    #[cfg(debug_assertions)]
+                    error_kind,
+                    #[cfg(debug_assertions)]
+                    raw_os_error,
+                }) => {
+                    #[cfg(debug_assertions)]
+                    {
+                        let detail =
+                            format!("rx_socket_read kind={:?} os={:?}", error_kind, raw_os_error);
+                        self.record_runtime_error(RamenError::SocketReadFailed, &detail);
+                    }
+                    #[cfg(not(debug_assertions))]
+                    {
+                        self.record_runtime_error(RamenError::SocketReadFailed, "");
+                    }
                 }
                 Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
             }
@@ -1981,21 +2216,55 @@ impl RamenTuiRuntime {
         datagram: &[u8; RAMEN_PACKET_SIZE],
         remote_addr: SocketAddr,
         now_millis: u64,
+        _debug_detail: &mut RamenRxDropDebugDetail,
     ) -> Result<(), RamenError> {
+        #[cfg(debug_assertions)]
+        {
+            _debug_detail.stage = "clock";
+            if let Some([i0, i1, i2, i3, s0, s1]) = datagram.get(0..6) {
+                let packed_u16: u16 = u16::from_be_bytes([*s0, *s1]);
+                _debug_detail.pad_index_bytes = Some([*i0, *i1, *i2, *i3]);
+                _debug_detail.sender_id_u8 = u8::try_from(packed_u16.wrapping_shr(12)).ok();
+                _debug_detail.packet_ts_mod_4096 = Some(packed_u16 & 0x0FFF);
+            }
+        }
         let local_now_mod_4096: u16 = read_current_timestamp_mod_4096_secs()?;
+        #[cfg(debug_assertions)]
+        {
+            _debug_detail.local_ts_mod_4096 = local_now_mod_4096;
+            _debug_detail.stage = "header_parse";
+        }
         let header = parse_ramen_packet_header_fail_fast(datagram, local_now_mod_4096)?;
+        #[cfg(debug_assertions)]
+        {
+            _debug_detail.stage = "find_peer_slot";
+        }
         let peer_slot: usize = self
             .app_config
             .borrow_remote_peer_roster()
             .find_peer_slot_by_collaborator_id(header.header_sender_id)?;
+        #[cfg(debug_assertions)]
+        {
+            _debug_detail.peer_slot = Some(peer_slot);
+            _debug_detail.stage = "lookback_check";
+        }
 
         match self.peer_sessions.get(peer_slot) {
             Some(session) => {
+                #[cfg(debug_assertions)]
+                {
+                    _debug_detail.highest_rx_u32 =
+                        Some(session.read_highest_authenticated_rx_u32());
+                }
                 session.check_inbound_index_within_lookback(header.header_pad_index)?
             }
             None => return Err(RamenError::SessionPeerSlotNotFound),
         }
 
+        #[cfg(debug_assertions)]
+        {
+            _debug_detail.stage = "read_rx_pad";
+        }
         let recv_pad_root: RamenAbsolutePath = self
             .app_config
             .borrow_remote_peer_roster()
@@ -2009,7 +2278,15 @@ impl RamenTuiRuntime {
             &mut recv_pad_line,
         )?;
 
+        #[cfg(debug_assertions)]
+        {
+            _debug_detail.stage = "poly1305_auth";
+        }
         let decoded = authenticate_and_decode_ramen_packet(datagram, header, &recv_pad_line)?;
+        #[cfg(debug_assertions)]
+        {
+            _debug_detail.stage = "burn_and_deliver";
+        }
 
         // Authenticated Endpoint Roaming: strictly AFTER Poly1305 verification succeeds,
         // update the peer's active reply address if the address family matches.
@@ -2120,15 +2397,26 @@ impl RamenTuiRuntime {
             }
         }
 
-        if need_send_confirm
-            && let Err(err) = self.send_one_packet_to_peer_slot(
+        if need_send_confirm {
+            let mut tx_debug = RamenTxSendDebugDetail::default();
+            if let Err(err) = self.send_one_packet_to_peer_slot(
                 peer_slot,
                 "",
                 Some(RamenResetAction::ConfirmTrafficLightReset),
-            )
-        {
-            self.record_runtime_error(err, "tx_reset_confirm");
-            self.info_bar_message = format_terse_ramen_error_badge(err);
+                &mut tx_debug,
+            ) {
+                #[cfg(debug_assertions)]
+                {
+                    let detail =
+                        tx_debug.format_tx_debug_log_context("tx_reset_confirm", peer_slot);
+                    self.record_runtime_error(err, &detail);
+                }
+                #[cfg(not(debug_assertions))]
+                {
+                    self.record_runtime_error(err, "");
+                }
+                self.info_bar_message = format_terse_ramen_error_badge(err);
+            }
         }
     }
 
@@ -2159,8 +2447,19 @@ impl RamenTuiRuntime {
             }
         };
 
-        if let Err(err) = self.send_one_packet_to_peer_slot(peer_slot, "", Some(action)) {
-            self.record_runtime_error(err, "tx_reset_menu");
+        let mut tx_debug = RamenTxSendDebugDetail::default();
+        if let Err(err) =
+            self.send_one_packet_to_peer_slot(peer_slot, "", Some(action), &mut tx_debug)
+        {
+            #[cfg(debug_assertions)]
+            {
+                let detail = tx_debug.format_tx_debug_log_context("tx_reset_menu", peer_slot);
+                self.record_runtime_error(err, &detail);
+            }
+            #[cfg(not(debug_assertions))]
+            {
+                self.record_runtime_error(err, "");
+            }
             self.info_bar_message = format_terse_ramen_error_badge(err);
         }
     }
@@ -2212,6 +2511,17 @@ impl RamenTuiRuntime {
             Err(err) => {
                 self.record_runtime_error(err, "render_info_rgb");
                 RAMEN_DEFAULT_TUI_INFO_RGB
+            }
+        };
+        let (info_bg_r, info_bg_g, info_bg_b): (u8, u8, u8) = match self
+            .tui_color_palette
+            .read_info_bar_bg_rgb()
+            .and_then(|c| c.read_rgb_channels())
+        {
+            Ok(rgb) => rgb,
+            Err(err) => {
+                self.record_runtime_error(err, "render_info_bg_rgb");
+                RAMEN_DEFAULT_TUI_INFO_BG_RGB
             }
         };
         let (input_r, input_g, input_b): (u8, u8, u8) = match self
@@ -2369,7 +2679,7 @@ impl RamenTuiRuntime {
         let info_widget = Paragraph::new(info_line).style(
             Style::default()
                 .fg(Color::Rgb(info_r, info_g, info_b))
-                .bg(Color::Black),
+                .bg(Color::Rgb(info_bg_r, info_bg_g, info_bg_b)),
         );
         frame.render_widget(info_widget, info_area);
 
@@ -2499,10 +2809,19 @@ pub fn run_ramen_tunnel_application() -> Result<(), RamenError> {
         Ok(sock) => sock,
         Err(_bind_err) => {
             if let Some(ref log_path) = error_log_path {
+                #[cfg(debug_assertions)]
+                let bind_log_ctx = format!(
+                    "startup_udp_bind addr={} kind={:?} os={:?}",
+                    self_addr,
+                    _bind_err.kind(),
+                    _bind_err.raw_os_error()
+                );
+                #[cfg(not(debug_assertions))]
+                let bind_log_ctx = "";
                 match append_ramen_error_log_entry(
                     log_path,
                     RamenError::SocketBindFailed,
-                    "startup_udp_bind",
+                    &bind_log_ctx,
                 ) {
                     Ok(()) => {}
                     Err(_log_err) => {
@@ -2915,5 +3234,47 @@ mod ramen_tui_tests {
         let ovf_err = parse_setup_u64_non_negative("99999999999999999999999999").unwrap_err();
         assert_eq!(ovf_err, RamenError::PadSizeExceedsSetupLimit);
         assert_eq!(ovf_err.ramen_error_code(), 174);
+    }
+
+    #[test]
+    fn rmn_network_debug_detail_structs_are_zero_sized_in_release_and_verbose_in_debug() {
+        #[cfg(not(debug_assertions))]
+        {
+            assert_eq!(std::mem::size_of::<RamenTxSendDebugDetail>(), 0);
+            assert_eq!(std::mem::size_of::<RamenRxDropDebugDetail>(), 0);
+        }
+
+        #[cfg(debug_assertions)]
+        {
+            let dst: SocketAddr = "[2001:db8::2]:41002".parse().unwrap();
+            let tx_detail = RamenTxSendDebugDetail {
+                stage: "udp_send",
+                destination: Some(dst),
+                io_error_kind: Some(io::ErrorKind::PermissionDenied),
+                raw_os_error: Some(13),
+                partial_bytes_written: None,
+                attempts_made: 3,
+            };
+            let tx_line = tx_detail.format_tx_debug_log_context("tx_send_to_peer", 0);
+            assert!(tx_line.contains("stage=udp_send"));
+            assert!(tx_line.contains("dst=[2001:db8::2]:41002"));
+            assert!(tx_line.contains("kind=PermissionDenied"));
+            assert!(tx_line.contains("os=13"));
+
+            let rx_detail = RamenRxDropDebugDetail {
+                stage: "header_parse",
+                local_ts_mod_4096: 1255,
+                packet_ts_mod_4096: Some(1200),
+                sender_id_u8: Some(2),
+                peer_slot: Some(0),
+                pad_index_bytes: Some([0, 0, 1, 7]),
+                highest_rx_u32: None,
+            };
+            let rx_line = rx_detail.format_rx_debug_log_context(dst);
+            assert!(rx_line.contains("stage=header_parse"));
+            assert!(rx_line.contains("sender=2"));
+            assert!(rx_line.contains("idx=0/0/1/7"));
+            assert!(rx_line.contains("pkt_ts=1200 local_ts=1255"));
+        }
     }
 }

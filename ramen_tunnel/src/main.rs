@@ -32,6 +32,10 @@ Base Color	80, 215, 95	#50D75F	Primary active text or highlights
 30% Darker	56, 150, 66	#389642	Muted or inactive text
 40% Darker	48, 129, 57	#308139	Disabled items or subtle background accents
 
+
+tail -f ramen_error.log
+
+tui_info_bg_rgb = "18,8,28"
 */
 
 #![forbid(unsafe_code)]

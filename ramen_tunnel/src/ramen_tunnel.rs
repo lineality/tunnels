@@ -141,11 +141,13 @@ pub const RAMEN_SOCKET_SEND_MAX_ATTEMPTS: u32 = 3;
 pub const RAMEN_SOCKET_SEND_BACKOFF_MILLIS: u64 = 5;
 
 /// Default TUI color palette RGB values (overridable per profile in `ramen.toml`).
-/// - `RAMEN_DEFAULT_TUI_INFO_RGB`:  quiet info-bar text on black background (`tui_info_rgb`).
-/// - `RAMEN_DEFAULT_TUI_TEXT_RGB`:  settled main vertical lane text (`tui_text_rgb`).
-/// - `RAMEN_DEFAULT_TUI_INPUT_RGB`: bottom text-input bar (`tui_input_rgb`).
+/// - `RAMEN_DEFAULT_TUI_INFO_RGB`:    info-bar foreground text (`tui_info_rgb`).
+/// - `RAMEN_DEFAULT_TUI_INFO_BG_RGB`: info-bar background fill (`tui_info_bg_rgb`).
+/// - `RAMEN_DEFAULT_TUI_TEXT_RGB`:    settled main vertical lane text (`tui_text_rgb`).
+/// - `RAMEN_DEFAULT_TUI_INPUT_RGB`:   bottom text-input bar (`tui_input_rgb`).
 pub const RAMEN_DEFAULT_TUI_INFO_RGB: (u8, u8, u8) = (28, 130, 42);
-pub const RAMEN_DEFAULT_TUI_TEXT_RGB: (u8, u8, u8) = (45, 168, 58);
+pub const RAMEN_DEFAULT_TUI_INFO_BG_RGB: (u8, u8, u8) = (24, 8, 80); // 2-2-4, and Noodles.
+pub const RAMEN_DEFAULT_TUI_TEXT_RGB: (u8, u8, u8) = (45, 180, 40); // Green Background text
 pub const RAMEN_DEFAULT_TUI_INPUT_RGB: (u8, u8, u8) = (195, 130, 60);
 
 /// Compile-time bijective Pearson permutation table (`gcd(167, 256) == 1`).
@@ -520,11 +522,11 @@ impl std::fmt::Display for RamenError {
 mod ramen_validated_types {
     use super::{
         RAMEN_ABSOLUTE_PATH_MAX_BYTES, RAMEN_COLLABORATOR_ID_MAX, RAMEN_COLLABORATOR_ID_MIN,
-        RAMEN_DEFAULT_TUI_INFO_RGB, RAMEN_DEFAULT_TUI_INPUT_RGB, RAMEN_DEFAULT_TUI_TEXT_RGB,
-        RAMEN_DISPLAY_NAME_MAX_BYTES, RAMEN_IDENTITY_NAME_MAX_BYTES, RAMEN_INDEX_LOW6_MASK,
-        RAMEN_MAX_PEERS, RAMEN_PAD_LINE_SIZE, RAMEN_PAD_LINES_PER_NEST0, RAMEN_PAD_LINES_PER_PAD,
-        RAMEN_PAD_LINES_PER_PAGE, RAMEN_PAD_TYPICAL_FS_BLOCK_BYTES, RAMEN_SETUP_MAX_LINES_PER_PEER,
-        RamenError,
+        RAMEN_DEFAULT_TUI_INFO_BG_RGB, RAMEN_DEFAULT_TUI_INFO_RGB, RAMEN_DEFAULT_TUI_INPUT_RGB,
+        RAMEN_DEFAULT_TUI_TEXT_RGB, RAMEN_DISPLAY_NAME_MAX_BYTES, RAMEN_IDENTITY_NAME_MAX_BYTES,
+        RAMEN_INDEX_LOW6_MASK, RAMEN_MAX_PEERS, RAMEN_PAD_LINE_SIZE, RAMEN_PAD_LINES_PER_NEST0,
+        RAMEN_PAD_LINES_PER_PAD, RAMEN_PAD_LINES_PER_PAGE, RAMEN_PAD_TYPICAL_FS_BLOCK_BYTES,
+        RAMEN_SETUP_MAX_LINES_PER_PEER, RamenError,
     };
 
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -1076,11 +1078,12 @@ mod ramen_validated_types {
     #[derive(Copy, Clone, PartialEq, Eq)]
     pub struct RamenTuiColorPalette {
         info_bar_fg_rgb: RamenRgbColor,
+        info_bar_bg_rgb: RamenRgbColor,
         lane_text_settled_rgb: RamenRgbColor,
         input_bar_fg_rgb: RamenRgbColor,
     }
 
-    // Adjust color, brightness, defulats here
+    // Adjust color, brightness, defaults here
     impl RamenTuiColorPalette {
         /// Default palette: muted green-on-black info bar, brighter settled lane text,
         /// and muted warm orange input prompt.
@@ -1090,6 +1093,11 @@ mod ramen_validated_types {
                     RAMEN_DEFAULT_TUI_INFO_RGB.0,
                     RAMEN_DEFAULT_TUI_INFO_RGB.1,
                     RAMEN_DEFAULT_TUI_INFO_RGB.2,
+                ),
+                info_bar_bg_rgb: RamenRgbColor::from_rgb_channels(
+                    RAMEN_DEFAULT_TUI_INFO_BG_RGB.0,
+                    RAMEN_DEFAULT_TUI_INFO_BG_RGB.1,
+                    RAMEN_DEFAULT_TUI_INFO_BG_RGB.2,
                 ),
                 lane_text_settled_rgb: RamenRgbColor::from_rgb_channels(
                     RAMEN_DEFAULT_TUI_TEXT_RGB.0,
@@ -1106,14 +1114,17 @@ mod ramen_validated_types {
 
         pub fn assemble_validated_tui_palette(
             info_bar_fg_rgb: RamenRgbColor,
+            info_bar_bg_rgb: RamenRgbColor,
             lane_text_settled_rgb: RamenRgbColor,
             input_bar_fg_rgb: RamenRgbColor,
         ) -> Result<RamenTuiColorPalette, RamenError> {
             info_bar_fg_rgb.recheck_rgb_color_integrity()?;
+            info_bar_bg_rgb.recheck_rgb_color_integrity()?;
             lane_text_settled_rgb.recheck_rgb_color_integrity()?;
             input_bar_fg_rgb.recheck_rgb_color_integrity()?;
             Ok(RamenTuiColorPalette {
                 info_bar_fg_rgb,
+                info_bar_bg_rgb,
                 lane_text_settled_rgb,
                 input_bar_fg_rgb,
             })
@@ -1122,6 +1133,11 @@ mod ramen_validated_types {
         pub fn read_info_bar_fg_rgb(&self) -> Result<RamenRgbColor, RamenError> {
             self.info_bar_fg_rgb.recheck_rgb_color_integrity()?;
             Ok(self.info_bar_fg_rgb)
+        }
+
+        pub fn read_info_bar_bg_rgb(&self) -> Result<RamenRgbColor, RamenError> {
+            self.info_bar_bg_rgb.recheck_rgb_color_integrity()?;
+            Ok(self.info_bar_bg_rgb)
         }
 
         pub fn read_lane_text_settled_rgb(&self) -> Result<RamenRgbColor, RamenError> {
@@ -1834,6 +1850,7 @@ mod ramen_validated_types {
             local_self_name.recheck_identity_name_integrity()?;
             local_self_display_name.recheck_display_name_integrity()?;
             let _info_rgb = tui_color_palette.read_info_bar_fg_rgb()?;
+            let _info_bg_rgb = tui_color_palette.read_info_bar_bg_rgb()?;
             let _text_rgb = tui_color_palette.read_lane_text_settled_rgb()?;
             let _input_rgb = tui_color_palette.read_input_bar_fg_rgb()?;
             let self_id_u8: u8 = local_self_id.read_collaborator_id_u8()?;
@@ -1889,9 +1906,10 @@ mod ramen_validated_types {
 
         pub fn read_tui_color_palette(&self) -> Result<RamenTuiColorPalette, RamenError> {
             let info_c = self.tui_color_palette.read_info_bar_fg_rgb()?;
+            let info_bg_c = self.tui_color_palette.read_info_bar_bg_rgb()?;
             let text_c = self.tui_color_palette.read_lane_text_settled_rgb()?;
             let input_c = self.tui_color_palette.read_input_bar_fg_rgb()?;
-            RamenTuiColorPalette::assemble_validated_tui_palette(info_c, text_c, input_c)
+            RamenTuiColorPalette::assemble_validated_tui_palette(info_c, info_bg_c, text_c, input_c)
         }
 
         pub fn borrow_remote_peer_roster(&self) -> &RamenPeerRoster {
@@ -3089,6 +3107,13 @@ pub fn load_ramen_app_config_from_toml(
             }
             None => default_palette.read_info_bar_fg_rgb()?,
         };
+    let tui_info_bg_rgb: RamenRgbColor =
+        match scan_optional_unique_toml_field_no_heap::<24>(config_path, "tui_info_bg_rgb")? {
+            Some(raw_rgb) => {
+                RamenRgbColor::parse_rgb_triplet_text(raw_rgb.read_scanned_toml_str()?)?
+            }
+            None => default_palette.read_info_bar_bg_rgb()?,
+        };
     let tui_text_rgb: RamenRgbColor =
         match scan_optional_unique_toml_field_no_heap::<24>(config_path, "tui_text_rgb")? {
             Some(raw_rgb) => {
@@ -3105,6 +3130,7 @@ pub fn load_ramen_app_config_from_toml(
         };
     let tui_color_palette = RamenTuiColorPalette::assemble_validated_tui_palette(
         tui_info_rgb,
+        tui_info_bg_rgb,
         tui_text_rgb,
         tui_input_rgb,
     )?;
@@ -3224,57 +3250,65 @@ pub fn write_ramen_app_config_to_toml(
     let self_addr: SocketAddr = app_config
         .borrow_local_self_endpoint()
         .read_endpoint_socket_addr()?;
+
     let palette = app_config.read_tui_color_palette()?;
     let (info_r, info_g, info_b) = palette.read_info_bar_fg_rgb()?.read_rgb_channels()?;
+    let (info_bg_r, info_bg_g, info_bg_b) = palette.read_info_bar_bg_rgb()?.read_rgb_channels()?;
     let (text_r, text_g, text_b) = palette.read_lane_text_settled_rgb()?.read_rgb_channels()?;
     let (input_r, input_g, input_b) = palette.read_input_bar_fg_rgb()?.read_rgb_channels()?;
     let roster = app_config.borrow_remote_peer_roster();
     let peer_count = roster.read_ramen_peer_count()?;
 
     if writeln!(
-        file,
-        "# Ramen OTP-UDP Tunnel Local-User Profile Configuration\n\
-             # Pad directories are resolved canonically relative to this profile directory:\n\
-             #   send pad:    <profile_dir>/{self_name}_to_<peer>_pad/\n\
-             #   receive pad: <profile_dir>/remote_collab/<peer>/<peer>_to_{self_name}_pad/\n\
-             ip_type = \"{ip_type}\"\n\
-             self_name = \"{self_name}\"\n\
-             self_display_name = \"{self_display_name}\"\n\
-             self_id = {self_id}\n\
-             {self_ip_key} = \"{self_ip}\"\n\
-             self_port = {self_port}\n\
-             \n\
-             # Optional TUI colors (R,G,B each 0..=255):\n\
-             #   tui_info_rgb  = info bar text on black background\n\
-             #   tui_text_rgb  = main vertical lane settled text\n\
-             #   tui_input_rgb = bottom text-input bar\n\
-             tui_info_rgb = \"{info_r},{info_g},{info_b}\"\n\
-             tui_text_rgb = \"{text_r},{text_g},{text_b}\"\n\
-             tui_input_rgb = \"{input_r},{input_g},{input_b}\"\n\
-             #\n\
-             # Bright text for main body: 80,215,95\n\
-             # standard body brightness: 68, 183, 81\n\
-             # Dimmer, muted: 64, 172, 76\n\
-             \n\
-             peer_count = {peer_count}\n",
-        ip_type = ip_family.read_ip_type_toml_str(),
-        self_name = self_name,
-        self_display_name = self_display_name,
-        self_id = self_id,
-        self_ip_key = self_ip_key,
-        self_ip = self_addr.ip(),
-        self_port = self_addr.port(),
-        info_r = info_r,
-        info_g = info_g,
-        info_b = info_b,
-        text_r = text_r,
-        text_g = text_g,
-        text_b = text_b,
-        input_r = input_r,
-        input_g = input_g,
-        input_b = input_b,
-        peer_count = peer_count
-    )
+            file,
+            "# Ramen OTP-UDP Tunnel Local-User Profile Configuration\n\
+                 # Pad directories are resolved canonically relative to this profile directory:\n\
+                 #   send pad:    <profile_dir>/{self_name}_to_<peer>_pad/\n\
+                 #   receive pad: <profile_dir>/remote_collab/<peer>/<peer>_to_{self_name}_pad/\n\
+                 ip_type = \"{ip_type}\"\n\
+                 self_name = \"{self_name}\"\n\
+                 self_display_name = \"{self_display_name}\"\n\
+                 self_id = {self_id}\n\
+                 {self_ip_key} = \"{self_ip}\"\n\
+                 self_port = {self_port}\n\
+                 \n\
+                 # Optional TUI colors (R,G,B each 0..=255):\n\
+                 #   tui_info_rgb    = info bar foreground text\n\
+                 #   tui_info_bg_rgb = info bar background (0,0,0 = black; e.g. 18,8,28 = subtle neon purple)\n\
+                 #   tui_text_rgb    = main vertical lane settled text\n\
+                 #   tui_input_rgb   = bottom text-input bar\n\
+                 tui_info_rgb = \"{info_r},{info_g},{info_b}\"\n\
+                 tui_info_bg_rgb = \"{info_bg_r},{info_bg_g},{info_bg_b}\"\n\
+                 tui_text_rgb = \"{text_r},{text_g},{text_b}\"\n\
+                 tui_input_rgb = \"{input_r},{input_g},{input_b}\"\n\
+                 #\n\
+                 # Bright text for main body: 80,215,95\n\
+                 # standard body brightness: 68, 183, 81\n\
+                 # Dimmer, muted: 64, 172, 76\n\
+                 \n\
+                 peer_count = {peer_count}\n",
+            ip_type = ip_family.read_ip_type_toml_str(),
+            self_name = self_name,
+            self_display_name = self_display_name,
+            self_id = self_id,
+            self_ip_key = self_ip_key,
+            self_ip = self_addr.ip(),
+            self_port = self_addr.port(),
+            info_r = info_r,
+            info_g = info_g,
+            info_b = info_b,
+            info_bg_r = info_bg_r,
+            info_bg_g = info_bg_g,
+            info_bg_b = info_bg_b,
+            text_r = text_r,
+            text_g = text_g,
+            text_b = text_b,
+            input_r = input_r,
+            input_g = input_g,
+            input_b = input_b,
+            peer_count = peer_count
+        )
+
     .is_err()
     {
         return Err(RamenError::TomlFileWriteFailed);
@@ -5068,6 +5102,7 @@ mod ramen_otp_tests {
         roster.append_ramen_peer_record(peer).unwrap();
         let custom_palette = RamenTuiColorPalette::assemble_validated_tui_palette(
             RamenRgbColor::parse_rgb_triplet_text("30, 120, 40").unwrap(),
+            RamenRgbColor::parse_rgb_triplet_text("18, 8, 28").unwrap(),
             RamenRgbColor::parse_rgb_triplet_text("90,225,105").unwrap(),
             RamenRgbColor::parse_rgb_triplet_text("200,135,65").unwrap(),
         )
